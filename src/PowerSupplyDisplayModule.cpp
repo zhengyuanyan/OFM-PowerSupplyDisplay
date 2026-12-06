@@ -35,9 +35,11 @@ PowerSupplyDisplayModule openknxPowerSupplyDisplayModule;
 /// 输入电压抖动导致背光熄灭后又自己亮起来）
 #define DISPLAY_FAULT_STABLE_MS 3000
 
-/// ETS“背光超时”的取值表（参数里存的是索引）
-static const uint16_t cTimeoutSeconds[] = {0, 10, 30, 60, 300};
-static const uint8_t cTimeoutCount = sizeof(cTimeoutSeconds) / sizeof(cTimeoutSeconds[0]);
+/// ETS“背光超时”的上限（秒），与 share.xml 的 maxInclusive 一致
+#define DISPLAY_TIMEOUT_MAX_S 3600
+
+/// 翻页键按下后需要保持多久才当真的按下（滤掉线上的毛刺）
+#define DISPLAY_BUTTON_CONFIRM_MS 50
 
 static void initInputStatusPins()
 {
@@ -86,10 +88,10 @@ void PowerSupplyDisplayModule::applyParameters(bool configured)
     if (_brightness > 100)
         _brightness = 100;
 
-    uint8_t timeoutIndex = (uint8_t)ParamDSP_BacklightTimeout;
-    if (timeoutIndex >= cTimeoutCount)
-        timeoutIndex = 0;
-    _timeoutS = cTimeoutSeconds[timeoutIndex];
+    // 背光超时现在是 ETS 里直接输入的秒数（0 = 常亮）
+    _timeoutS = (uint16_t)ParamDSP_BacklightTimeout;
+    if (_timeoutS > DISPLAY_TIMEOUT_MAX_S)
+        _timeoutS = DISPLAY_TIMEOUT_MAX_S;
 
     // 额定值取自电源模块的 ETS 参数（同一份 knxprod.h；没有电源模块时用默认值）
 #ifdef ParamBPS_SC8815BusCurrent
@@ -344,7 +346,9 @@ void PowerSupplyDisplayModule::updatePageButtons(uint32_t now)
             continue;
         }
 
-        if (b.pressed != b.raw && !delayCheckMillis(b.timer, OPENKNX_BUTTON_DEBOUNCE))
+        // 按下还要再稳一会儿才算数（30 ms 太短，线上的偶发毛刺会让屏幕
+        // 熄灭后自己亮起来）
+        if (b.pressed != b.raw && !delayCheckMillis(b.timer, DISPLAY_BUTTON_CONFIRM_MS))
             continue;
 
         const bool wasPressed = b.pressed;
@@ -356,7 +360,7 @@ void PowerSupplyDisplayModule::updatePageButtons(uint32_t now)
         // ---- 按下边沿 ----
         const bool wasOn = _backlightOn;
         _userOff = false; // 有按键动作就以"要看得见"为准
-        wake();
+        wake("button");
         if (!wasOn)
             continue; // 这一下只是把屏幕叫醒
 
@@ -381,10 +385,16 @@ void PowerSupplyDisplayModule::setBacklight(bool on)
     displayPortSetBacklight(on ? _brightness : 0);
 }
 
-void PowerSupplyDisplayModule::wake()
+void PowerSupplyDisplayModule::wake(const char *reason)
 {
+    const bool wasOn = _backlightOn;
     _lastActivity = delayTimerInit();
     setBacklight(true);
+
+    // 熄灭 -> 点亮时打一条日志：现场如果又出现"自己亮起来"，
+    // 从串口就能看出是谁点的灯
+    if (!wasOn)
+        logInfoP("Display: backlight on (%s)", reason);
 }
 
 void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
@@ -419,10 +429,19 @@ void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
         logInfoP("Display: fault state %s", fault ? "active (backlight stays on)" : "cleared");
     }
 
-    // 常亮，或者有持续故障（这时一定要能看见）
-    if (_timeoutS == 0 || _faultStable)
+    // 常亮（ETS 里超时 = 0）就一直亮。
+    // 故障只用来“保持点亮”，绝不再用它来“点亮”：屏幕熄灭以后，只有
+    // 用户按键 / 控制台命令能让它亮起来，否则故障位哪怕稳定存在也会让
+    // 屏幕在夜里自己亮（现场反馈的就是这个问题）。
+    if (_timeoutS == 0)
     {
-        wake();
+        wake("always on");
+        return;
+    }
+
+    if (_faultStable && _backlightOn)
+    {
+        wake("fault"); // 故障期间不进入超时倒计时
         return;
     }
 
@@ -495,7 +514,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
     if (arguments.rfind("on", 0) == 0 && arguments.length() == 2)
     {
         _userOff = false;
-        wake();
+        wake("console");
         logInfoP("Display: backlight on");
         return true;
     }
@@ -557,7 +576,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
         if (value >= 0 && value <= 3600)
         {
             _timeoutS = (uint16_t)value;
-            wake();
+            wake("console");
             logInfoP("Display: backlight timeout %us", _timeoutS);
         }
         else
@@ -572,7 +591,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
         const int value = atoi(arguments.c_str() + 5);
         if (value >= 0 && value < PowerSupplyDisplayPage_Count)
         {
-            wake();
+            wake("console");
             displayUiShowPage((uint8_t)value);
             logInfoP("Display: page %u", (unsigned)displayUiPage());
         }

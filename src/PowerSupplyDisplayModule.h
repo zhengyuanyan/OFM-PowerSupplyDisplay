@@ -148,7 +148,7 @@ class PowerSupplyDisplayModule : public OpenKNX::Module
     void pushUiData(uint32_t now);
 
     void setBacklight(bool on);
-    void wake();
+    void wake(const char *reason = "console");
     void updateBacklight(uint32_t now);
 };
 
