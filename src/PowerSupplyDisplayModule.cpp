@@ -31,6 +31,10 @@ PowerSupplyDisplayModule openknxPowerSupplyDisplayModule;
 /// LVGL 心跳周期
 #define DISPLAY_LVGL_TICK_MS 5
 
+/// 故障位去抖时间：连续这么久有故障才认为“真的有故障”（防止 I2C 偶发读错、
+/// 输入电压抖动导致背光熄灭后又自己亮起来）
+#define DISPLAY_FAULT_STABLE_MS 3000
+
 /// ETS“背光超时”的取值表（参数里存的是索引）
 static const uint16_t cTimeoutSeconds[] = {0, 10, 30, 60, 300};
 static const uint8_t cTimeoutCount = sizeof(cTimeoutSeconds) / sizeof(cTimeoutSeconds[0]);
@@ -392,14 +396,31 @@ void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
         return;
     }
 
-    // 常亮，或者有故障 / 过温（这时一定要能看见）
+    // 故障 / 过温时屏幕要能看见，但**不能直接拿瞬时故障位点灯**：
+    // SC8815 / INA238 / TMP102 偶发一次 I2C 读错、或者输入电压在阈值附近
+    // 抖动一下，都会让故障位闪一下就消失。以前那样处理的结果就是屏幕熄灭
+    // 之后时不时自己又亮起来（实测就是这么个现象）。
+    // 这里加 3 s 的滞回：连续 3 s 有故障才算“真的有故障”，连续 3 s 没有
+    // 才算恢复，中间的一闪而过直接忽略。
     bool fault = (_unit[PowerSupplyDisplay_Bus].fault != 0) || (_unit[PowerSupplyDisplay_Bus].alarm != 0) ||
                  (_unit[PowerSupplyDisplay_Aux].fault != 0) || (_unit[PowerSupplyDisplay_Aux].alarm != 0);
 #if BPS_HAS_NTC_SENSOR
     fault = fault || openknxNtcSensorModule.anyAlarm();
 #endif
 
-    if (_timeoutS == 0 || fault)
+    if (fault != _faultRaw)
+    {
+        _faultRaw = fault;
+        _faultTimer = now;
+    }
+    else if (fault != _faultStable && delayCheck(_faultTimer, DISPLAY_FAULT_STABLE_MS))
+    {
+        _faultStable = fault;
+        logInfoP("Display: fault state %s", fault ? "active (backlight stays on)" : "cleared");
+    }
+
+    // 常亮，或者有持续故障（这时一定要能看见）
+    if (_timeoutS == 0 || _faultStable)
     {
         wake();
         return;

@@ -119,6 +119,11 @@ class PowerSupplyDisplayModule : public OpenKNX::Module
     bool _userOff = false; // 控制台 disp off：一直保持熄灭，直到 disp on 或按键
     uint32_t _lastActivity = 0;
 
+    // ---- 故障位去抖（背光用，见 updateBacklight）----
+    bool _faultRaw = false;    // 原始故障状态（瞬时）
+    bool _faultStable = false; // 去抖后的故障状态
+    uint32_t _faultTimer = 0;
+
     uint32_t _lvglTimer = 0;
     uint32_t _uiTimer = 0;
     uint32_t _addressTimer = 0;

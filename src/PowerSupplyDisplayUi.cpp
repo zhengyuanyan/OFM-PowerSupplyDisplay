@@ -98,39 +98,35 @@ static int cHomeLoad[2] = {-1, -1};
 static int cHomeStateTone[2] = {-1, -1};
 
 /* 温度页 */
-static lv_obj_t *sTempMax = nullptr;       /* 最高温度大字 */
-static lv_obj_t *sTempMaxUnit = nullptr;   /* 后面的单位 */
-static lv_obj_t *sTempMaxState = nullptr;  /* 正常 / 过温 / 无数据 */
-static lv_obj_t *sTempMaxDot = nullptr;
-static lv_obj_t *sTempMaxBar = nullptr;
-static lv_obj_t *sTempCountLabel = nullptr; /* 卡片右下角"共 n 路" */
-static lv_obj_t *sTempAlarmLabel = nullptr; /* 底部告警条：阈值 */
-static lv_obj_t *sTempBoards = nullptr;     /* 底部告警条：两路板载温度 */
-static lv_obj_t *sTempStatus = nullptr;     /* 顶栏右上角文字 */
-static lv_obj_t *sTempStatusDot = nullptr;  /* 顶栏右上角状态点 */
-static lv_obj_t *sTempRow[DISPLAY_NTC_MAX] = {nullptr};
-static lv_obj_t *sTempRowDot[DISPLAY_NTC_MAX] = {nullptr};
-static lv_obj_t *sTempRowValue[DISPLAY_NTC_MAX] = {nullptr};
-static lv_obj_t *sTempRowBar[DISPLAY_NTC_MAX] = {nullptr};
-static lv_obj_t *sTempDisabled = nullptr;  /* 0 路时的提示 */
+static lv_obj_t *sTempNtc = nullptr;       /* NTC 最高温度大字 */
+static lv_obj_t *sTempNtcUnit = nullptr;   /* 后面的单位 */
+static lv_obj_t *sTempNtcState = nullptr;  /* 正常 / 过温 / 无数据 */
+static lv_obj_t *sTempNtcDot = nullptr;
+static lv_obj_t *sTempNtcBar = nullptr;
+static lv_obj_t *sTempSide[2] = {nullptr};     /* 两张副卡的大数字 */
+static lv_obj_t *sTempSideUnit[2] = {nullptr}; /* 两张副卡的单位 */
+static lv_obj_t *sTempSideBar[2] = {nullptr};  /* 两张副卡的进度条 */
+static lv_obj_t *sTempMax = nullptr;           /* 告警条：当前最高 */
+static lv_obj_t *sTempAlarmLabel = nullptr;    /* 大卡右下角：告警阈值 */
+static lv_obj_t *sTempLimit = nullptr;         /* 告警条：阈值数值 */
+static lv_obj_t *sTempStatus = nullptr;        /* 顶栏右上角文字 */
+static lv_obj_t *sTempStatusDot = nullptr;     /* 顶栏右上角状态点 */
 static lv_obj_t *sTrendLine = nullptr;
 static lv_point_precise_t sTrendPts[TREND_POINTS];
 static int sTrendValue[TREND_POINTS];
 static uint32_t sTrendTimer = 0;
 static bool sTrendDirty = true;
 
-static char cTempMax[8] = {0};
+static char cTempNtc[8] = {0};
 static char cTempState[16] = {0};
-static char cTempCount[16] = {0};
-static char cTempAlarm[16] = {0};
-static char cTempBoards[32] = {0};
-static char cTempRowValue[DISPLAY_NTC_MAX][8] = {{0}};
+static char cTempSide[2][8] = {{0}};
+static char cTempMax[24] = {0};
+static char cTempAlarm[20] = {0};
+static char cTempLimit[12] = {0};
 static char cTempStatus[16] = {0};
-static int cTempMaxBarVal = -1;
-static int cTempRowBarVal[DISPLAY_NTC_MAX] = {-1, -1, -1, -1};
+static int cTempNtcBarVal = -1;
+static int cTempSideBarVal[2] = {-1, -1};
 static int cTempTone = -1;
-static int cTempRowTone[DISPLAY_NTC_MAX] = {-1, -1, -1, -1};
-static uint8_t cTempRowCount = 0xFF;
 
 /* 系统页 */
 static lv_obj_t *sSysRow[7] = {nullptr};
@@ -596,45 +592,43 @@ static lv_obj_t *buildTemp(void)
     lv_obj_t *s = mkScreen();
     sTempStatus = mkTopbar(s, "温度监控", "NTC 正常", C_GREEN, &sTempStatusDot);
 
-    /* 顶部：所有 NTC 通道里的最高温度 */
-    lv_obj_t *c = mkCard(s, 10, 30, 220, 66, C_WARM_BG, C_WARM_BG2, C_WARM_LINE);
-    mkLab(c, 9, 2, F_SM, lv_color_hex(0xB9CBD6), "NTC 最高温度");
+    /* 大卡：NTC（多路时取最高） */
+    lv_obj_t *c = mkCard(s, 10, 30, 220, 76, C_WARM_BG, C_WARM_BG2, C_WARM_LINE);
+    mkLab(c, 9, 3, F_SM, lv_color_hex(0xB9CBD6), "MOS 管温度 · NTC");
 
-    sTempMax = mkLab(c, 9, 13, F_NUM, lv_color_hex(0xFFF4E2), "--");
-    sTempMaxUnit = mkLab(c, 0, 0, F_SM, C_AMBER_HI, "℃");
-    alignUnit(sTempMaxUnit, sTempMax, 2);
+    sTempNtc = mkLab(c, 9, 22, F_NUM, lv_color_hex(0xFFF4E2), "--");
+    sTempNtcUnit = mkLab(c, 0, 0, F_SM, C_AMBER_HI, "℃");
+    alignUnit(sTempNtcUnit, sTempNtc, 2);
 
     // 状态点与状态文字共享同一条垂直中心线
-    sTempMaxState = mkLab(c, 0, 0, F_TINY, C_GREEN, "--");
-    lv_obj_align(sTempMaxState, LV_ALIGN_TOP_RIGHT, -9, 3);
-    sTempMaxDot = mkDot(c, 0, 0, C_GREEN);
-    alignStatusDot(sTempMaxDot, sTempMaxState);
+    sTempNtcState = mkLab(c, 178, 2, F_TINY, C_GREEN, "--");
+    sTempNtcDot = mkDot(c, 0, 0, C_GREEN);
+    lv_obj_align_to(sTempNtcDot, sTempNtcState, LV_ALIGN_OUT_LEFT_MID, -3, 0);
 
-    sTempMaxBar = mkBar(c, 9, 50, 202, 4, C_AMBER, 0);
+    sTempNtcBar = mkBar(c, 9, 56, 202, 4, C_AMBER, 0);
 
-    mkLab(c, 9, 56, F_TINY, C_TXT2, "NTC 10k · B3950");
-    sTempCountLabel = mkLabRight(c, 120, 56, 91, F_TINY, C_TXT3, "");
+    mkLab(c, 9, 61, F_TINY, C_TXT2, "NTC 10k · B3950");
+    sTempAlarmLabel = mkLabRight(c, 120, 61, 91, F_TINY, C_TXT2, "");
 
-    /* 每路一行：状态点 / NTCn / 进度条 / 温度 */
-    static const char *const rowNames[DISPLAY_NTC_MAX] = {"NTC1", "NTC2", "NTC3", "NTC4"};
-    for (uint8_t i = 0; i < DISPLAY_NTC_MAX; i++)
+    /* 两张副卡：总线 / 辅助板载温度 */
+    for (uint8_t i = 0; i < 2; i++)
     {
-        lv_obj_t *row = mkObj(s, 10, 100 + (int32_t)i * 17, 220, 17);
-        sTempRow[i] = row;
+        const int32_t x = i ? 124 : 10;
+        lv_obj_t *sc = mkCard(s, x, 112, 106, 50, C_CARD, C_CARD_DK, C_LINE);
+        mkLab(sc, 7, 3, F_TINY, C_TXT3, i ? "辅助输出" : "总线输出");
+        mkLab(sc, 52, 3, F_TINY, C_TXT2, "SC8815");
 
-        sTempRowDot[i] = mkDot(row, 3, 6, C_TXT3);
-        mkLab(row, 12, 1, F_TINY, C_TXT2, rowNames[i]);
-        sTempRowBar[i] = mkBar(row, 50, 7, 86, 4, C_GREEN, 0);
-        sTempRowValue[i] = mkLabRight(row, 146, 0, 72, F_SM, C_TXT, "--");
+        sTempSide[i] = mkLab(sc, 7, 16, F_LG, C_TXT, "--");
+        sTempSideUnit[i] = mkLab(sc, 0, 0, F_TINY, C_TXT2, "℃");
+        alignUnit(sTempSideUnit[i], sTempSide[i], 1);
+
+        sTempSideBar[i] = mkBar(sc, 7, 40, 92, 3, C_GREEN, 0);
     }
 
-    sTempDisabled = mkLab(s, 10, 134, F_SM, C_TXT3, "NTC 未启用（ETS：NTC 路数）");
-    lv_obj_set_hidden(sTempDisabled, true);
-
-    /* 迷你趋势（1 px 折线，12 个点 = 近 30 分钟，曲线画的是最高温度） */
+    /* 迷你趋势（1 px 折线，12 个点 = 近 30 分钟，画的是 NTC 最高温度） */
     sTrendLine = lv_line_create(s);
     lv_obj_remove_style_all(sTrendLine);
-    lv_obj_set_pos(sTrendLine, 12, 184);
+    lv_obj_set_pos(sTrendLine, 12, 180);
     lv_obj_set_style_line_width(sTrendLine, 1, 0);
     lv_obj_set_style_line_color(sTrendLine, C_AMBER, 0);
     lv_obj_set_style_line_rounded(sTrendLine, true, 0);
@@ -643,11 +637,11 @@ static lv_obj_t *buildTemp(void)
 
     mkLabRight(s, 150, 170, 78, F_TINY, C_TXT3, "近 30 分钟");
 
-    /* 底部：过温阈值 + 两路板载温度 */
-    lv_obj_t *ab = mkCard(s, 10, 214, 220, 18, lv_color_hex(0x241D14), lv_color_hex(0x1D1711), C_WARM_LINE);
-    mkLab(ab, 9, 2, F_TINY, C_TXT2, "过温阈值");
-    sTempAlarmLabel = mkLab(ab, 66, 2, F_TINY, C_AMBER_HI, "");
-    sTempBoards = mkLabRight(ab, 110, 2, 101, F_TINY, C_TXT3, "");
+    /* 告警条 */
+    lv_obj_t *ab = mkCard(s, 10, 220, 220, 18, lv_color_hex(0x241D14), lv_color_hex(0x1D1711), C_WARM_LINE);
+    mkLab(ab, 9, 2, F_TINY, C_TXT2, "过温保护阈值");
+    sTempLimit = mkLab(ab, 79, 2, F_TINY, C_AMBER_HI, "");
+    sTempMax = mkLabRight(ab, 120, 2, 91, F_TINY, C_TXT3, "");
     return s;
 }
 
@@ -655,60 +649,7 @@ static void updateTemp(const PowerSupplyDisplayPageData &d)
 {
     char buffer[24];
 
-    /* ---- 通道行：路数变化时才动 HIDDEN 标记 ---- */
-    if (cTempRowCount != d.ntcCount)
-    {
-        cTempRowCount = d.ntcCount;
-        for (uint8_t i = 0; i < DISPLAY_NTC_MAX; i++)
-        {
-            if (i < d.ntcCount)
-                lv_obj_set_hidden(sTempRow[i], false);
-            else
-                lv_obj_set_hidden(sTempRow[i], true);
-        }
-
-        if (d.ntcCount == 0)
-            lv_obj_set_hidden(sTempDisabled, false);
-        else
-            lv_obj_set_hidden(sTempDisabled, true);
-    }
-
-    /* ---- 每路数值 ---- */
-    for (uint8_t i = 0; i < d.ntcCount && i < DISPLAY_NTC_MAX; i++)
-    {
-        const bool ok = d.ntcOk[i];
-        const bool over = ok && d.ntcTemperatureC[i] >= d.ntcAlarmC;
-
-        if (ok)
-        {
-            fmtTemp(buffer, sizeof(buffer), d.ntcTemperatureC[i]);
-            strncat(buffer, "℃", sizeof(buffer) - strlen(buffer) - 1);
-        }
-        else
-        {
-            snprintf(buffer, sizeof(buffer), "--");
-        }
-        setText(sTempRowValue[i], cTempRowValue[i], sizeof(cTempRowValue[i]), buffer);
-
-        int32_t bar = ok ? (int32_t)(d.ntcTemperatureC[i] + 0.5f) : 0;
-        if (bar > 100)
-            bar = 100;
-        if (bar < 0)
-            bar = 0;
-        setBar(sTempRowBar[i], &cTempRowBarVal[i], bar);
-
-        const int tone = ok ? (over ? 2 : 1) : 0; /* 0 灰 / 1 绿 / 2 琥珀 */
-        if (cTempRowTone[i] != tone)
-        {
-            cTempRowTone[i] = tone;
-            const lv_color_t color = (tone == 1) ? C_GREEN : (tone == 2) ? C_AMBER
-                                                                         : C_TXT3;
-            lv_obj_set_style_bg_color(sTempRowDot[i], color, 0);
-            lv_obj_set_style_text_color(sTempRowValue[i], color, 0);
-        }
-    }
-
-    /* ---- 最高温度 ---- */
+    /* NTC：多路时显示最高温度 */
     float highestC = 0.0f;
     const bool anyOk = ntcHighest(d, &highestC);
     const bool over = anyOk && highestC >= d.ntcAlarmC;
@@ -717,53 +658,64 @@ static void updateTemp(const PowerSupplyDisplayPageData &d)
         fmtTemp(buffer, sizeof(buffer), highestC);
     else
         snprintf(buffer, sizeof(buffer), "--");
-    if (setText(sTempMax, cTempMax, sizeof(cTempMax), buffer))
-        alignUnit(sTempMaxUnit, sTempMax, 2);
+    if (setText(sTempNtc, cTempNtc, sizeof(cTempNtc), buffer))
+        alignUnit(sTempNtcUnit, sTempNtc, 2);
 
-    const int tone = anyOk ? (over ? 2 : 1) : 0;
+    const int tone = anyOk ? (over ? 2 : 1) : 0; /* 0 灰 / 1 绿 / 2 琥珀 */
     if (cTempTone != tone)
     {
         cTempTone = tone;
         const lv_color_t color = (tone == 1) ? C_GREEN : (tone == 2) ? C_AMBER
                                                                      : C_TXT3;
-        lv_obj_set_style_text_color(sTempMaxState, color, 0);
-        lv_obj_set_style_bg_color(sTempMaxDot, color, 0);
+        lv_obj_set_style_text_color(sTempNtcState, color, 0);
+        lv_obj_set_style_bg_color(sTempNtcDot, color, 0);
     }
 
-    if (setText(sTempMaxState, cTempState, sizeof(cTempState),
+    if (setText(sTempNtcState, cTempState, sizeof(cTempState),
                 anyOk ? (over ? "过温" : "正常") : (d.ntcCount == 0 ? "未启用" : "无数据")))
-        alignStatusDot(sTempMaxDot, sTempMaxState);
+        alignStatusDot(sTempNtcDot, sTempNtcState);
 
-    int32_t maxBar = anyOk ? (int32_t)(highestC + 0.5f) : 0;
-    if (maxBar > 100)
-        maxBar = 100;
-    if (maxBar < 0)
-        maxBar = 0;
-    setBar(sTempMaxBar, &cTempMaxBarVal, maxBar);
+    int32_t ntcBar = anyOk ? (int32_t)(highestC + 0.5f) : 0;
+    if (ntcBar > 100)
+        ntcBar = 100;
+    if (ntcBar < 0)
+        ntcBar = 0;
+    setBar(sTempNtcBar, &cTempNtcBarVal, ntcBar);
 
-    /* ---- 通道数 / 过温阈值 ---- */
-    snprintf(buffer, sizeof(buffer), "共 %u 路", (unsigned)d.ntcCount);
-    setText(sTempCountLabel, cTempCount, sizeof(cTempCount), buffer);
+    /* 两路板载温度传感器 */
+    int32_t maxTemp = 0;
+    for (uint8_t i = 0; i < 2; i++)
+    {
+        const PowerSupplyDisplayValues &v = d.unit[i];
+        if (v.valid)
+            fmtTemp(buffer, sizeof(buffer), v.temperatureC);
+        else
+            snprintf(buffer, sizeof(buffer), "--");
+        if (setText(sTempSide[i], cTempSide[i], sizeof(cTempSide[i]), buffer))
+            alignUnit(sTempSideUnit[i], sTempSide[i], 1);
 
-    snprintf(buffer, sizeof(buffer), "%d ℃", (int)(d.ntcAlarmC + 0.5f));
+        int32_t bar = v.valid ? (int32_t)(v.temperatureC + 0.5f) : 0;
+        if (bar > 100)
+            bar = 100;
+        if (bar < 0)
+            bar = 0;
+        setBar(sTempSideBar[i], &cTempSideBarVal[i], bar);
+        if (v.valid && (int32_t)(v.temperatureC + 0.5f) > maxTemp)
+            maxTemp = (int32_t)(v.temperatureC + 0.5f);
+    }
+    if (anyOk && (int32_t)(highestC + 0.5f) > maxTemp)
+        maxTemp = (int32_t)(highestC + 0.5f);
+
+    snprintf(buffer, sizeof(buffer), "当前最高 %d ℃", (int)maxTemp);
+    setText(sTempMax, cTempMax, sizeof(cTempMax), buffer);
+
+    snprintf(buffer, sizeof(buffer), "告警 %d℃", (int)(d.ntcAlarmC + 0.5f));
     setText(sTempAlarmLabel, cTempAlarm, sizeof(cTempAlarm), buffer);
 
-    /* ---- 底部：两路板载温度 ---- */
-    char busTemp[8];
-    char auxTemp[8];
-    if (d.unit[0].valid)
-        fmtTemp(busTemp, sizeof(busTemp), d.unit[0].temperatureC);
-    else
-        snprintf(busTemp, sizeof(busTemp), "--");
-    if (d.unit[1].valid)
-        fmtTemp(auxTemp, sizeof(auxTemp), d.unit[1].temperatureC);
-    else
-        snprintf(auxTemp, sizeof(auxTemp), "--");
+    snprintf(buffer, sizeof(buffer), "%d ℃", (int)(d.ntcAlarmC + 0.5f));
+    setText(sTempLimit, cTempLimit, sizeof(cTempLimit), buffer);
 
-    snprintf(buffer, sizeof(buffer), "总线 %s℃ · 辅助 %s℃", busTemp, auxTemp);
-    setText(sTempBoards, cTempBoards, sizeof(cTempBoards), buffer);
-
-    /* ---- 趋势（只有真的滚入新采样点时才重画） ---- */
+    /* 趋势（只有真的滚入新采样点时才重画） */
     trendPush(highestC, anyOk);
     if (sTrendDirty)
     {
@@ -771,7 +723,7 @@ static void updateTemp(const PowerSupplyDisplayPageData &d)
         sTrendDirty = false;
     }
 
-    /* ---- 顶栏状态 ---- */
+    /* 顶栏状态 */
     const char *status = (d.ntcCount == 0) ? "NTC 关闭" : !anyOk ? "NTC 无数据" : over ? "过温" : "NTC 正常";
     const lv_color_t color = (d.ntcCount == 0 || !anyOk || over) ? C_AMBER : C_GREEN;
     if (strncmp(cTempStatus, status, sizeof(cTempStatus) - 1) != 0)
