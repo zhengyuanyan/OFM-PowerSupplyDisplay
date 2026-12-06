@@ -53,7 +53,7 @@
             </Script>
           </Static>
           <Dynamic>
-            <!-- 屏上内容全部由固件固定布局（总线半屏 + 辅助半屏 + 报警对话框），
+            <!-- 屏上内容全部由固件固定布局（主页 / 温度监控 / 系统信息 三页，复位按键翻页），
                  ETS 里只有背光相关的 3 个参数。 -->
             <Channel Id="%AID%_CH-%PREFIX%" Number="%PREFIX%" Name="Main" Text="电源显示屏" Icon="remote-desktop" HelpContext="DSP-Anzeige">
               <ParameterBlock Id="%AID%_PB-nnn" Name="DisplaySettings" Text="电源显示屏" Icon="remote-desktop" ShowInComObjectTree="true" HelpContext="DSP-Anzeige">

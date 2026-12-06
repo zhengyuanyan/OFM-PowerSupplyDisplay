@@ -3,6 +3,15 @@
 #include "ModuleVersionCheck.h"
 #include "PowerSupplyDisplayPort.h"
 
+// 可选依赖：NTC 温度检测模块（lib/OFM-NtcSensor）。没有这个库时温度页显示"--"。
+#if __has_include("NtcSensorModule.h")
+    #include "NtcSensorModule.h"
+    #define BPS_HAS_NTC_SENSOR 1
+#else
+    #define BPS_HAS_NTC_SENSOR 0
+#endif
+
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,41 +22,28 @@ PowerSupplyDisplayModule openknxPowerSupplyDisplayModule;
  *  常量
  * ========================================================================== */
 
-/// 报警对话框每页显示几行
-#define DISPLAY_ALARM_PAGE_SIZE 4
-/// 多于一行报警时的翻页间隔
-#define DISPLAY_ALARM_PAGE_MS 3000
-
 /// 数值刷新周期（数值变化很慢，4 Hz 足够，省 CPU 给 KNX 栈）
 #define DISPLAY_VALUE_REFRESH_MS 250
+
+/// KNX 设备地址刷新周期（地址只在 ETS 下载时变，1 s 足够）
+#define DISPLAY_ADDRESS_REFRESH_MS 1000
 
 /// LVGL 心跳周期
 #define DISPLAY_LVGL_TICK_MS 5
 
-/// 开机界面：每行芯片状态揭开的间隔与起始延迟（制造"正在检测"的节奏感）
-#define DISPLAY_BOOT_ROW_START_MS 300
-#define DISPLAY_BOOT_ROW_MS 140
-/// 开机界面最短显示时间与最长等待时间（收不到数据也会自动进入主界面）
-#define DISPLAY_BOOT_MIN_MS 2200
-#define DISPLAY_BOOT_TIMEOUT_MS 8000
-
-/// 每个故障位的显示文案（顺序 = 故障位 bit0..bit7）
-static const char *const cAlarmText[8] = {
-    "SC8815 无应答", // 0x01
-    "INA238 无应答", // 0x02
-    "温度传感器无应答", // 0x04
-    "输出短路",       // 0x08
-    "SC8815 过温",   // 0x10
-    "INA238 过流",   // 0x20
-    "输入电压过高",   // 0x40
-    "输入电压过低",   // 0x80
-};
-
-static const char *const cSideAlarmTitle[PowerSupplyDisplay_SideCount] = {"总线报警", "辅助报警"};
-
 /// ETS“背光超时”的取值表（参数里存的是索引）
 static const uint16_t cTimeoutSeconds[] = {0, 10, 30, 60, 300};
 static const uint8_t cTimeoutCount = sizeof(cTimeoutSeconds) / sizeof(cTimeoutSeconds[0]);
+
+static void initInputStatusPins()
+{
+#ifdef OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN
+    openknx.gpio.pinMode(OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN, INPUT);
+#endif
+#ifdef OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN
+    openknx.gpio.pinMode(OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN, INPUT);
+#endif
+}
 
 /* ============================================================================
  *  模块基本信息
@@ -90,6 +86,20 @@ void PowerSupplyDisplayModule::applyParameters(bool configured)
     if (timeoutIndex >= cTimeoutCount)
         timeoutIndex = 0;
     _timeoutS = cTimeoutSeconds[timeoutIndex];
+
+    // 额定值取自电源模块的 ETS 参数（同一份 knxprod.h；没有电源模块时用默认值）
+#ifdef ParamBPS_SC8815BusCurrent
+    if (ParamBPS_SC8815BusCurrent > 0)
+        _ratedBus_mA = (uint16_t)ParamBPS_SC8815BusCurrent;
+#endif
+#ifdef ParamBPS_SC8815AuxCurrent
+    if (ParamBPS_SC8815AuxCurrent > 0)
+        _ratedAux_mA = (uint16_t)ParamBPS_SC8815AuxCurrent;
+#endif
+#ifdef ParamBPS_SC8815AuxVoltage
+    if (ParamBPS_SC8815AuxVoltage > 0)
+        _ratedAux_V = (uint16_t)ParamBPS_SC8815AuxVoltage;
+#endif
 }
 
 /* ============================================================================
@@ -107,29 +117,36 @@ void PowerSupplyDisplayModule::setup(bool configured)
         return;
     }
 
-    registerWakeButtons();
+    registerPageButtons();
     initInputStatusPins();
-    updateInputStatus();
 
+    _uptimeStart = delayTimerInit();
     _backlightOn = true;
     _lastActivity = delayTimerInit();
 
-    if (_enabled)
-    {
-        // 先建立并刷出开机界面，再打开背光（软开关）：
-        // 面板 GRAM 里上一次运行的画面不会被照出来，主界面对象也还没建立
-        startBoot();
-        displayPortSetBacklight(_brightness);
-    }
-    else
-    {
-        // ETS 关掉显示：不显示开机界面，但主界面对象仍建好，disp on 时能看到内容
-        displayUiBegin();
-        displayPortSetBacklight(0);
-    }
+    char version[16];
+    snprintf(version, sizeof(version), "%u.%u.%u", (unsigned)MODULE_PowerSupplyDisplay_Version_Major,
+             (unsigned)MODULE_PowerSupplyDisplay_Version_Minor,
+             (unsigned)MODULE_PowerSupplyDisplay_Version_Revision);
+
+    // 设备地址在 setup() 阶段还取不到：KNX 栈要等 knx.start() 之后才从
+    // EEPROM 恢复 _ownAddress（那时 knx.configured() 也才是 true），
+    // 所以这里先建界面，地址交给 loop 里的 sampleKnxAddress() 刷新。
+    displayUiBegin(HARDWARE_NAME, version, nullptr);
+
+    // 先把第一帧推上去（此时还没收到电源数据，显示 "--"），再决定背光
+    pushUiData(_lastActivity);
+    if (displayPortDisplay() != nullptr)
+        lv_refr_now(displayPortDisplay());
+
+    displayPortSetBacklight(_enabled ? _brightness : 0);
 
     logInfoP("Display: 240x240 ST7789 ready, %s, brightness %u%%, backlight timeout %us",
              _enabled ? "enabled" : "disabled", _brightness, _timeoutS);
+    logInfoP("Display: page buttons bus=prev(GPIO%u) aux=next(GPIO%u), NTC module %s",
+             (unsigned)(_pageButtonCount > 0 ? _pageButton[0].pin : 0),
+             (unsigned)(_pageButtonCount > 1 ? _pageButton[1].pin : 0),
+             BPS_HAS_NTC_SENSOR ? "available" : "not linked");
 }
 
 void PowerSupplyDisplayModule::loop(bool configured)
@@ -153,23 +170,15 @@ void PowerSupplyDisplayModule::loop(bool configured)
         lv_timer_handler();
     }
 
-    // 开机界面期间只刷开机界面：数值 / 报警 / 背光超时都等它结束
-    if (_bootActive)
-    {
-        updateBoot(now);
-        return;
-    }
+    updatePageButtons(now);
+    sampleKnxAddress(now);
 
-    // 数值刷新
     if (delayCheck(_uiTimer, DISPLAY_VALUE_REFRESH_MS))
     {
         _uiTimer = now;
-        displayUiSetSide(false, _unit[PowerSupplyDisplay_Bus]);
-        displayUiSetSide(true, _unit[PowerSupplyDisplay_Aux]);
-        updateInputStatus();
+        pushUiData(now);
     }
 
-    updateAlarmDialog(now);
     updateBacklight(now);
 }
 
@@ -180,7 +189,7 @@ void PowerSupplyDisplayModule::loop(bool configured)
 void PowerSupplyDisplayModule::setUnit(bool isAux, bool chipOk, bool inaOk, bool tempOk, bool outputOn,
                                        float inputVoltage_mV, float inputCurrent_mA,
                                        float outputVoltage_mV, float outputCurrent_mA, float temperatureC,
-                                       uint8_t faultCode)
+                                       uint8_t faultCode, uint8_t alarmCode)
 {
     PowerSupplyDisplayValues &v = _unit[isAux ? PowerSupplyDisplay_Aux : PowerSupplyDisplay_Bus];
 
@@ -190,200 +199,170 @@ void PowerSupplyDisplayModule::setUnit(bool isAux, bool chipOk, bool inaOk, bool
     v.tempOk = tempOk;
     v.outputOn = outputOn;
     v.fault = faultCode;
+    v.alarm = alarmCode;
     v.inputVoltage_mV = inputVoltage_mV;
     v.inputCurrent_mA = inputCurrent_mA;
     v.outputVoltage_mV = outputVoltage_mV;
     v.outputCurrent_mA = outputCurrent_mA;
     v.temperatureC = temperatureC;
+}
 
-    _unitSeen[isAux ? PowerSupplyDisplay_Aux : PowerSupplyDisplay_Bus] = true;
+/// 把 _unit[] + NTC 模块 + ETS 额定值组装成界面数据
+void PowerSupplyDisplayModule::pushUiData(uint32_t now)
+{
+    PowerSupplyDisplayPageData data;
+
+    data.unit[0] = _unit[PowerSupplyDisplay_Bus];
+    data.unit[1] = _unit[PowerSupplyDisplay_Aux];
+
+    // 两路输入共用一路电源：优先用总线侧 ADIN，总线侧没数据时退回辅助侧
+    if (_unit[PowerSupplyDisplay_Bus].valid)
+        data.inputVoltage_mV = _unit[PowerSupplyDisplay_Bus].inputVoltage_mV;
+    else
+        data.inputVoltage_mV = _unit[PowerSupplyDisplay_Aux].inputVoltage_mV;
+
+#if defined(OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN) && defined(OPENKNX_BPS_INPUT_A_POWER_STATUS_ACTIVE_ON)
+    data.inputAOn = openknx.gpio.digitalRead(OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN) ==
+                    OPENKNX_BPS_INPUT_A_POWER_STATUS_ACTIVE_ON;
+#endif
+#if defined(OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN) && defined(OPENKNX_BPS_INPUT_B_POWER_STATUS_ACTIVE_ON)
+    data.inputBOn = openknx.gpio.digitalRead(OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN) ==
+                    OPENKNX_BPS_INPUT_B_POWER_STATUS_ACTIVE_ON;
+#endif
+
+#if BPS_HAS_NTC_SENSOR
+    // NTC 由 OFM-NtcSensor 采样：路数 / 有效位 / 过温阈值都按 ETS 参数走
+    data.ntcCount = openknxNtcSensorModule.channelCount();
+    if (data.ntcCount > DISPLAY_NTC_MAX)
+        data.ntcCount = DISPLAY_NTC_MAX;
+    for (uint8_t i = 0; i < data.ntcCount; i++)
+    {
+        data.ntcOk[i] = openknxNtcSensorModule.channelOk(i);
+        data.ntcTemperatureC[i] = openknxNtcSensorModule.temperature(i);
+    }
+    data.ntcAlarmC = openknxNtcSensorModule.alarmThresholdC();
+#endif
+
+    data.ratedBus_mA = _ratedBus_mA;
+    data.ratedAux_mA = _ratedAux_mA;
+    data.ratedAux_V = _ratedAux_V;
+
+    data.uptime_min = (now - _uptimeStart) / 60000u;
+
+    data.anyFault = (_unit[PowerSupplyDisplay_Bus].fault != 0) || (_unit[PowerSupplyDisplay_Bus].alarm != 0) ||
+                    (_unit[PowerSupplyDisplay_Aux].fault != 0) || (_unit[PowerSupplyDisplay_Aux].alarm != 0);
+#if BPS_HAS_NTC_SENSOR
+    data.anyFault = data.anyFault || openknxNtcSensorModule.anyAlarm();
+#endif
+
+    displayUiUpdate(data);
 }
 
 /* ============================================================================
- *  开机界面
+ *  KNX 设备地址（系统信息页）
+ * ----------------------------------------------------------------------------
+ *  setup() 阶段取不到：KNX 栈在 knx.start() 之后才从 EEPROM 恢复 _ownAddress，
+ *  在此之前 knx.configured() 是 false、individualAddress() 还是 0xFFFF。
+ *  所以这里在 loop 里每秒读一次，地址变化了就更新标签：
+ *      15.15.255  设备还没在 ETS 里编程（KNX 栈的默认地址）
+ *      0.0.0      地址还没恢复出来
  * ========================================================================== */
 
-void PowerSupplyDisplayModule::startBoot(bool replay)
+void PowerSupplyDisplayModule::sampleKnxAddress(uint32_t now)
 {
-    if (replay || !displayUiBootVisible())
-        displayUiBeginBoot();
+    // 第一次调用必须立刻执行（_addressTimer 初值 0）
+    if (_addressTimer != 0 && !delayCheck(_addressTimer, DISPLAY_ADDRESS_REFRESH_MS))
+        return;
+    _addressTimer = now;
 
-    // setup() 里没有 loop 的 5 ms 心跳，这里直接刷一帧，让开机界面立刻可见
-    if (displayPortDisplay() != nullptr)
-        lv_refr_now(displayPortDisplay());
+    const uint16_t address = knx.individualAddress();
+    char buffer[16];
+    if (address == 0x0000)
+        snprintf(buffer, sizeof(buffer), "--");
+    else
+        snprintf(buffer, sizeof(buffer), "%u.%u.%u", (unsigned)((address >> 12) & 0x0F),
+                 (unsigned)((address >> 8) & 0x0F), (unsigned)(address & 0xFF));
 
-    _bootActive = true;
-    _bootStart = delayTimerInit();
-    logInfoP("Display: boot screen%s", replay ? " (replay)" : "");
+    if (strncmp(_knxAddress, buffer, sizeof(_knxAddress) - 1) == 0)
+        return;
+
+    strncpy(_knxAddress, buffer, sizeof(_knxAddress) - 1);
+    _knxAddress[sizeof(_knxAddress) - 1] = 0;
+    displayUiSetKnxAddress(buffer);
+    logInfoP("Display: KNX address %s (%s)", buffer, knx.configured() ? "configured" : "unconfigured");
 }
 
-void PowerSupplyDisplayModule::updateBoot(uint32_t now)
+/* ============================================================================
+ *  翻页按键（两路 SC8815 的外部复位按键，短按翻页）
+ * ========================================================================== */
+
+void PowerSupplyDisplayModule::registerPageButtons()
 {
-    const uint32_t elapsed = now - _bootStart;
+    _pageButtonCount = 0;
 
-    // 逐行揭开：先给"检测中"，再显示实际结果
-    uint8_t revealed = 0;
-    if (elapsed >= DISPLAY_BOOT_ROW_START_MS)
-        revealed = (uint8_t)((elapsed - DISPLAY_BOOT_ROW_START_MS) / DISPLAY_BOOT_ROW_MS + 1);
-    if (revealed > DISPLAY_BOOT_CHIP_COUNT)
-        revealed = DISPLAY_BOOT_CHIP_COUNT;
+    // 0 = 上一页（总线复位按键），1 = 下一页（辅助复位按键）
+#if defined(OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN) && defined(OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN_ACTIVE_ON)
+    _pageButton[_pageButtonCount].pin = OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN;
+    _pageButton[_pageButtonCount].activeLevel = OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN_ACTIVE_ON;
+    _pageButton[_pageButtonCount].raw = false;
+    _pageButton[_pageButtonCount].pressed = false;
+    _pageButton[_pageButtonCount].timer = 0;
+    _pageButtonCount++;
+#endif
+#if defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN) && defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN_ACTIVE_ON)
+    _pageButton[_pageButtonCount].pin = OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN;
+    _pageButton[_pageButtonCount].activeLevel = OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN_ACTIVE_ON;
+    _pageButton[_pageButtonCount].raw = false;
+    _pageButton[_pageButtonCount].pressed = false;
+    _pageButton[_pageButtonCount].timer = 0;
+    _pageButtonCount++;
+#endif
+}
 
-    for (uint8_t i = 0; i < DISPLAY_BOOT_CHIP_COUNT; i++)
+/**
+ * @brief 扫描翻页按键：按下边沿翻一页；背光熄灭时第一下只叫醒屏幕
+ *
+ * 纯旁听：不 pinMode、不消费事件，所以既不影响 OpenKNX 的编程模式，
+ * 也不影响电源模块的长按 3 s 复位判定。
+ */
+void PowerSupplyDisplayModule::updatePageButtons(uint32_t now)
+{
+    for (uint8_t i = 0; i < _pageButtonCount; i++)
     {
-        const uint8_t side = (i < 3) ? PowerSupplyDisplay_Bus : PowerSupplyDisplay_Aux;
-        if (i >= revealed || !_unitSeen[side])
+        PageButton &b = _pageButton[i];
+        const bool raw = (openknx.gpio.digitalRead(b.pin) == b.activeLevel);
+
+        // 原始电平有变化 -> 重新去抖计时，本次不判断
+        if (raw != b.raw)
         {
-            displayUiSetBootChip(i, DisplayBoot_Pending);
+            b.raw = raw;
+            b.timer = now;
             continue;
         }
 
-        const PowerSupplyDisplayValues &v = _unit[side];
-        const bool ok = (i % 3 == 0) ? v.chipOk : (i % 3 == 1) ? v.inaOk : v.tempOk;
-        displayUiSetBootChip(i, ok ? DisplayBoot_Ok : DisplayBoot_Fail);
-    }
+        if (b.pressed != b.raw && !delayCheckMillis(b.timer, OPENKNX_BUTTON_DEBOUNCE))
+            continue;
 
-    displayUiSetBootProgress((uint8_t)(revealed * 100 / DISPLAY_BOOT_CHIP_COUNT));
+        const bool wasPressed = b.pressed;
+        b.pressed = b.raw;
 
-    const bool dataAvailable = _unitSeen[PowerSupplyDisplay_Bus] && _unitSeen[PowerSupplyDisplay_Aux];
-    if ((revealed >= DISPLAY_BOOT_CHIP_COUNT && dataAvailable && elapsed >= DISPLAY_BOOT_MIN_MS) ||
-        elapsed >= DISPLAY_BOOT_TIMEOUT_MS)
-    {
-        _bootActive = false;
-        displayUiFinishBoot();
+        if (!b.pressed || wasPressed)
+            continue;
 
-        // 开机界面走完才建立主界面：在此之前主界面的对象根本不存在，
-        // 所以启动时不可能先露出主界面
-        displayUiBegin();
+        // ---- 按下边沿 ----
+        const bool wasOn = _backlightOn;
+        _userOff = false; // 有按键动作就以"要看得见"为准
+        wake();
+        if (!wasOn)
+            continue; // 这一下只是把屏幕叫醒
 
-        // 立刻把最新数据刷到主界面，避免先闪一下 "--"
-        updateInputStatus();
-        displayUiSetSide(false, _unit[PowerSupplyDisplay_Bus]);
-        displayUiSetSide(true, _unit[PowerSupplyDisplay_Aux]);
-        displayUiSetInputPower(_inputOn[0], _inputOn[1]);
-
-        // 立即切换，不等下一轮 loop 的心跳
-        if (displayPortDisplay() != nullptr)
-            lv_refr_now(displayPortDisplay());
-
-        _lastActivity = now;
-
-        logInfoP("Display: boot screen finished");
-    }
-}
-
-/* ============================================================================
- *  报警对话框
- * ========================================================================== */
-
-bool PowerSupplyDisplayModule::anyAlarm() const
-{
-    if (_testMode)
-        return true;
-    for (uint8_t s = 0; s < PowerSupplyDisplay_SideCount; s++)
-        if (_unit[s].fault != 0)
-            return true;
-    return false;
-}
-
-void PowerSupplyDisplayModule::showAlarmPage()
-{
-    if (_alarmItemCount == 0)
-    {
-        displayUiSetAlarm(false, nullptr, nullptr);
-        return;
-    }
-
-    const uint8_t first = (uint8_t)(_alarmPage * DISPLAY_ALARM_PAGE_SIZE);
-    const uint8_t last = (uint8_t)(first + DISPLAY_ALARM_PAGE_SIZE);
-    const uint8_t end = (last < _alarmItemCount) ? last : _alarmItemCount;
-
-    // 标题：整页同侧就用该侧的名字，混排就用通用的
-    const uint8_t side = _alarmItemSide[first];
-    bool sameSide = true;
-    for (uint8_t i = (uint8_t)(first + 1); i < end; i++)
-    {
-        if (_alarmItemSide[i] != side)
-        {
-            sameSide = false;
-            break;
-        }
-    }
-
-    char body[256];
-    body[0] = '\0';
-    for (uint8_t i = first; i < end; i++)
-    {
-        if (i > first)
-            strncat(body, "\n", sizeof(body) - strlen(body) - 1);
-        strncat(body, cAlarmText[_alarmItemBit[i]], sizeof(body) - strlen(body) - 1);
-    }
-
-    // 还有下一页时给个提示，让人知道屏幕在轮播
-    if (_alarmItemCount > DISPLAY_ALARM_PAGE_SIZE)
-    {
-        char more[32];
-        snprintf(more, sizeof(more), "\n(%u/%u)", (unsigned)(_alarmPage + 1),
-                 (unsigned)((_alarmItemCount + DISPLAY_ALARM_PAGE_SIZE - 1) / DISPLAY_ALARM_PAGE_SIZE));
-        strncat(body, more, sizeof(body) - strlen(body) - 1);
-    }
-
-    displayUiSetAlarm(true, sameSide ? cSideAlarmTitle[side] : "电源报警", body);
-}
-
-void PowerSupplyDisplayModule::updateAlarmDialog(uint32_t now)
-{
-    uint16_t mask = 0;
-    for (uint8_t s = 0; s < PowerSupplyDisplay_SideCount; s++)
-        mask |= (uint16_t)_unit[s].fault << (s * 8);
-    if (_testMode)
-        mask = 0xFFFF;
-
-    bool refresh = false;
-
-    // 注意：不能只依赖 mask != _alarmShownMask，比如 disp test 关闭后
-    // 真实掩码可能正好等于上一次的值，必须用 _alarmDirty 显式要求重建。
-    if (mask != _alarmShownMask || _alarmDirty)
-    {
-        _alarmDirty = false;
-        _alarmShownMask = mask;
-        _alarmPage = 0;
-        _alarmCycleTimer = now;
-
-        _alarmItemCount = 0;
-        for (uint8_t s = 0; s < PowerSupplyDisplay_SideCount; s++)
-        {
-            for (uint8_t b = 0; b < 8; b++)
-            {
-                if (mask & ((uint16_t)1 << (s * 8 + b)))
-                {
-                    _alarmItemSide[_alarmItemCount] = s;
-                    _alarmItemBit[_alarmItemCount] = b;
-                    _alarmItemCount++;
-                }
-            }
-        }
-
-        if (_alarmItemCount > 0)
-        {
-            logInfoP("Display: %u alarm(s) active (mask 0x%04X)", _alarmItemCount, mask);
-            wake();
-        }
+        if (i == 0)
+            displayUiPreviousPage();
         else
-        {
-            logInfoP("Display: no active alarm");
-        }
-        refresh = true;
-    }
-    else if (_alarmItemCount > DISPLAY_ALARM_PAGE_SIZE && delayCheck(_alarmCycleTimer, DISPLAY_ALARM_PAGE_MS))
-    {
-        _alarmCycleTimer = now;
-        const uint8_t pages = (uint8_t)((_alarmItemCount + DISPLAY_ALARM_PAGE_SIZE - 1) / DISPLAY_ALARM_PAGE_SIZE);
-        _alarmPage = (uint8_t)((_alarmPage + 1) % pages);
-        refresh = true;
-    }
+            displayUiNextPage();
 
-    if (refresh)
-        showAlarmPage();
+        logInfoP("Display: page %u (%s button)", (unsigned)displayUiPage(), i == 0 ? "bus" : "aux");
+    }
 }
 
 /* ============================================================================
@@ -406,16 +385,21 @@ void PowerSupplyDisplayModule::wake()
 
 void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
 {
-    // 常亮，或者有报警（报警时一定要能看见）
-    if (_timeoutS == 0 || anyAlarm())
+    // 控制台 disp off：保持熄灭，直到 disp on 或按一下翻页按键
+    if (_userOff)
     {
-        wake();
+        setBacklight(false);
         return;
     }
 
-    // 按键唤醒：PROG 按键 + 两路 SC8815 的外部复位按键（短按即可点亮）。
-    // 这里只读电平，长按 3 s 的复位逻辑完全由电源模块自己处理。
-    if (anyWakeButtonPressed(now))
+    // 常亮，或者有故障 / 过温（这时一定要能看见）
+    bool fault = (_unit[PowerSupplyDisplay_Bus].fault != 0) || (_unit[PowerSupplyDisplay_Bus].alarm != 0) ||
+                 (_unit[PowerSupplyDisplay_Aux].fault != 0) || (_unit[PowerSupplyDisplay_Aux].alarm != 0);
+#if BPS_HAS_NTC_SENSOR
+    fault = fault || openknxNtcSensorModule.anyAlarm();
+#endif
+
+    if (_timeoutS == 0 || fault)
     {
         wake();
         return;
@@ -425,145 +409,47 @@ void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
         setBacklight(false);
 }
 
-void PowerSupplyDisplayModule::registerWakeButtons()
-{
-    // PROG 按键：OpenKNX 核心已把它配成 INPUT_PULLUP（按下 = LOW）
-#ifdef PROG_BUTTON_PIN
-    addWakeButton(PROG_BUTTON_PIN, LOW);
-#endif
-
-    // 两路 SC8815 的外部复位按键：有效电平跟随电源模块的 *_ACTIVE_ON 宏。
-    // 读这两根线不会影响“长按 3 s 才触发复位”的判定。
-#if defined(OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN) && defined(OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN_ACTIVE_ON)
-    addWakeButton(OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN,
-                  OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN_ACTIVE_ON);
-#endif
-#if defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN) && defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN_ACTIVE_ON)
-    addWakeButton(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN,
-                  OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN_ACTIVE_ON);
-#endif
-}
-
-/**
- * @brief 初始化 A/B 路输入电源供电状态引脚（只读输入）
- *
- * 引脚由 external 逻辑驱动；没有定义对应宏的板子自动跳过。
- */
-void PowerSupplyDisplayModule::initInputStatusPins()
-{
-#ifdef OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN
-    openknx.gpio.pinMode(OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN, INPUT);
-#endif
-#ifdef OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN
-    openknx.gpio.pinMode(OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN, INPUT);
-#endif
-}
-
-/**
- * @brief 读取 A/B 路输入电源供电状态并刷新左侧状态列
- */
-void PowerSupplyDisplayModule::updateInputStatus()
-{
-    bool on[2] = {false, false};
-
-#ifdef OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN
-    on[0] = openknx.gpio.digitalRead(OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN) == OPENKNX_BPS_INPUT_A_POWER_STATUS_ACTIVE_ON;
-#endif
-#ifdef OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN
-    on[1] = openknx.gpio.digitalRead(OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN) == OPENKNX_BPS_INPUT_B_POWER_STATUS_ACTIVE_ON;
-#endif
-
-    if (on[0] == _inputOn[0] && on[1] == _inputOn[1])
-        return;
-
-    _inputOn[0] = on[0];
-    _inputOn[1] = on[1];
-    logInfoP("Display: input power A %s, B %s", on[0] ? "on" : "off", on[1] ? "on" : "off");
-    displayUiSetInputPower(on[0], on[1]);
-}
-
-void PowerSupplyDisplayModule::addWakeButton(uint8_t pin, uint8_t activeLevel)
-{
-    if (_wakeCount >= DISPLAY_WAKE_BUTTON_MAX)
-        return;
-
-    _wakePin[_wakeCount] = pin;
-    _wakeActive[_wakeCount] = activeLevel;
-    _wakePressed[_wakeCount] = false;
-    _wakeTimer[_wakeCount] = 0;
-    _wakeCount++;
-}
-
-/**
- * @brief 扫描唤醒按键，返回是否出现一次新的“按下”
- *
- * 带去抖，只在按下的那个边沿返回 true（一直按住不会反复唤醒）。
- * 纯旁听：不 pinMode、不消费事件，所以既不影响 OpenKNX 的编程模式，
- * 也不影响电源模块的长按复位判定。
- */
-bool PowerSupplyDisplayModule::anyWakeButtonPressed(uint32_t now)
-{
-    bool pressed = false;
-
-    for (uint8_t i = 0; i < _wakeCount; i++)
-    {
-        const uint8_t level = openknx.gpio.digitalRead(_wakePin[i]) ? HIGH : LOW;
-        const bool raw = (level == _wakeActive[i]);
-        if (raw == _wakePressed[i])
-            continue;
-
-        // 电平变化：等去抖时间过去再确认
-        if (!delayCheckMillis(_wakeTimer[i], OPENKNX_BUTTON_DEBOUNCE))
-            continue;
-
-        _wakeTimer[i] = now;
-        _wakePressed[i] = raw;
-        if (raw)
-            pressed = true;
-    }
-
-    return pressed;
-}
-
 /* ============================================================================
  *  控制台
  * ========================================================================== */
 
 void PowerSupplyDisplayModule::showInformations()
 {
-    logInfoP("Display: %s, %s, brightness %u%%, invert %u, rotation %u, timeout %us",
+    logInfoP("Display: %s, %s, brightness %u%%, invert %u, rotation %u, timeout %us, page %u",
              _displayOk ? "port ok" : "port FAILED", _enabled ? "enabled" : "disabled", _brightness,
-             displayPortInvert() ? 1 : 0, displayPortRotation(), _timeoutS);
-    logInfoP("Display: backlight %s, boot %s, %u alarm item(s), mask 0x%04X, test mode %s",
-             _backlightOn ? "on" : "off", _bootActive ? "active" : "done", _alarmItemCount, _alarmShownMask,
-             _testMode ? "on" : "off");
-    logInfoP("Display: %u wake button(s) armed (PROG + SC8815 reset pins)", _wakeCount);
-    logInfoP("Display: input power A %s, B %s", _inputOn[0] ? "on" : "off", _inputOn[1] ? "on" : "off");
+             displayPortInvert() ? 1 : 0, displayPortRotation(), _timeoutS, (unsigned)displayUiPage());
+    logInfoP("Display: backlight %s, rated bus %u mA / aux %u V %u mA", _backlightOn ? "on" : "off",
+             (unsigned)_ratedBus_mA, (unsigned)_ratedAux_V, (unsigned)_ratedAux_mA);
+#if BPS_HAS_NTC_SENSOR
+    logInfoP("Display: NTC %u/%u channel(s) from NtcSensor, alarm %.0f C",
+             (unsigned)openknxNtcSensorModule.channelCount(), (unsigned)openknxNtcSensorModule.availableChannels(),
+             (double)openknxNtcSensorModule.alarmThresholdC());
+#endif
+    logInfoP("Display: %u page button(s) armed (bus = prev, aux = next)", _pageButtonCount);
 
     static const char *const sideNames[PowerSupplyDisplay_SideCount] = {"总线", "辅助"};
     for (uint8_t s = 0; s < PowerSupplyDisplay_SideCount; s++)
     {
         const PowerSupplyDisplayValues &v = _unit[s];
-        logInfoP("Display %s: %s, in %.1f V / %.0f mA, out %.1f V / %.0f mA, %.1f C, fault 0x%02X",
+        logInfoP("Display %s: %s, in %.1f V / %.0f mA, out %.1f V / %.0f mA, %.1f C, fault 0x%02X, alarm 0x%02X",
                  sideNames[s], v.valid ? (v.outputOn ? "on" : "off") : "no data", (double)(v.inputVoltage_mV / 1000.0f),
                  (double)v.inputCurrent_mA, (double)(v.outputVoltage_mV / 1000.0f), (double)v.outputCurrent_mA,
-                 (double)v.temperatureC, v.fault);
+                 (double)v.temperatureC, v.fault, v.alarm);
     }
 }
 
 void PowerSupplyDisplayModule::showHelp()
 {
     openknx.console.printHelpLine("disp", "显示电源显示模块的帮助");
-    openknx.console.printHelpLine("disp info", "显示屏幕状态与两路测量值");
+    openknx.console.printHelpLine("disp info", "显示屏幕状态、当前页与两路测量值");
     openknx.console.printHelpLine("disp on|off", "开 / 关背光（不带参数则切换）");
     openknx.console.printHelpLine("disp bright <1..100>", "设置背光亮度（%）");
     openknx.console.printHelpLine("disp invert on|off", "屏幕反色开关（画面像底片时切换）");
     openknx.console.printHelpLine("disp rot <0..3>", "屏幕方向 0/90/180/270 度");
     openknx.console.printHelpLine("disp timeout <0..300>", "背光超时秒数（0 = 常亮）");
-    openknx.console.printHelpLine("disp test on|off", "强制弹出所有报警对话框（检查界面/字库）");
-    openknx.console.printHelpLine("disp boot", "重新播放开机界面（OpenKNX 图标 + 芯片初始化状态）");
+    openknx.console.printHelpLine("disp page <0..2>", "跳到指定页：0 主页 / 1 温度 / 2 系统");
     openknx.console.printHelpLine("disp redraw", "整屏强制重绘");
-    openknx.console.printHelpLine("(硬件)", "背光被超时熄灭后：短按 PROG 或任一路复位按键即可点亮");
+    openknx.console.printHelpLine("(硬件)", "短按总线复位按键 = 上一页，短按辅助复位按键 = 下一页");
 }
 
 bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagnoseKo)
@@ -587,6 +473,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
 
     if (arguments.rfind("on", 0) == 0 && arguments.length() == 2)
     {
+        _userOff = false;
         wake();
         logInfoP("Display: backlight on");
         return true;
@@ -594,6 +481,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
 
     if (arguments.rfind("off", 0) == 0 && arguments.length() == 3)
     {
+        _userOff = true;
         _backlightOn = true; // 让 setBacklight 真的写一次
         setBacklight(false);
         logInfoP("Display: backlight off");
@@ -606,6 +494,7 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
         if (value >= 1 && value <= 100)
         {
             _brightness = (uint8_t)value;
+            _userOff = false;
             _backlightOn = false; // 强制重写
             setBacklight(true);
             logInfoP("Display: brightness %u%%", _brightness);
@@ -657,12 +546,19 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
         return true;
     }
 
-    if (arguments.rfind("test", 0) == 0)
+    if (arguments.rfind("page ", 0) == 0)
     {
-        _testMode = !(arguments.find("off") != std::string::npos);
-        _alarmDirty = true; // 强制重新生成对话框（开/关都要立即生效）
-        wake();
-        logInfoP("Display: test mode %s", _testMode ? "on" : "off");
+        const int value = atoi(arguments.c_str() + 5);
+        if (value >= 0 && value < PowerSupplyDisplayPage_Count)
+        {
+            wake();
+            displayUiShowPage((uint8_t)value);
+            logInfoP("Display: page %u", (unsigned)displayUiPage());
+        }
+        else
+        {
+            logInfoP("disp: page out of range (0..2)");
+        }
         return true;
     }
 
@@ -670,18 +566,6 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
     {
         displayUiRefreshAll();
         logInfoP("Display: redraw");
-        return true;
-    }
-
-    if (arguments == "boot")
-    {
-        if (!_displayOk || !_enabled)
-        {
-            logInfoP("disp: display not available");
-            return true;
-        }
-        startBoot(true);
-        wake();
         return true;
     }
 

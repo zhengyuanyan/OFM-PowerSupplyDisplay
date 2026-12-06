@@ -66,26 +66,40 @@ Write-Host $symbols -ForegroundColor DarkGray
 # ---- 2. generate ------------------------------------------------------------------
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
 
+# The 30 px font is a number-only font: a 30 px CJK glyph costs ~450 bytes, and the
+# cmap ends up as the contiguous block 45..57 ("-", ".", "/", "0".."9") = 13 glyphs.
+# main value is just a fixed point number.  All UI text uses 10 / 11 / 13 / 16 px.
+$numSymbols = "0123456789.-"
+
 $sizes = @(
-    @{ Name = "lv_font_ps_16"; Size = 16 },
-    @{ Name = "lv_font_ps_20"; Size = 20 }
+    @{ Name = "lv_font_ps_10"; Size = 10; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
+    @{ Name = "lv_font_ps_11"; Size = 11; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
+    @{ Name = "lv_font_ps_13"; Size = 13; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
+    @{ Name = "lv_font_ps_16"; Size = 16; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
+    @{ Name = "lv_font_ps_30"; Size = 30; Symbols = $numSymbols; Range = "";           Expected = 13 }
 )
 
 foreach ($entry in $sizes) {
     $outFile = Join-Path $outDir ("{0}.c" -f $entry.Name)
     Write-Host ("Generating {0} ({1} px) ..." -f $entry.Name, $entry.Size) -ForegroundColor Yellow
 
-    & npx --yes ("lv_font_conv@{0}" -f $LvFontConvVersion) `
-        --font $FontFile `
-        --size $entry.Size `
-        --bpp 4 `
-        --format lvgl `
-        --range 0x20-0x7E `
-        --symbols $symbols `
-        --lv-font-name $entry.Name `
-        --lv-include "lvgl.h" `
-        --force-fast-kern-format `
-        -o $outFile
+    $arguments = @(
+        "--yes", ("lv_font_conv@{0}" -f $LvFontConvVersion),
+        "--font", $FontFile,
+        "--size", $entry.Size,
+        "--bpp", "4",
+        "--format", "lvgl"
+    )
+    if ($entry.Range -ne "") { $arguments += @("--range", $entry.Range) }
+    $arguments += @(
+        "--symbols", $entry.Symbols,
+        "--lv-font-name", $entry.Name,
+        "--lv-include", "lvgl.h",
+        "--force-fast-kern-format",
+        "-o", $outFile
+    )
+
+    & npx @arguments
 
     if ($LASTEXITCODE -ne 0) {
         Write-Host ("lv_font_conv failed for {0}" -f $entry.Name) -ForegroundColor Red
@@ -96,9 +110,9 @@ foreach ($entry in $sizes) {
     $content = Get-Content -LiteralPath $outFile -Raw -Encoding UTF8
     $lengths = [regex]::Matches($content, '\.list_length\s*=\s*(\d+)') | ForEach-Object { [int]$_.Groups[1].Value }
     $sparse = ($lengths | Measure-Object -Maximum).Maximum
-    Write-Host ("  sparse cmap entries: {0} (expected {1})" -f $sparse, $chars.Count) -ForegroundColor Cyan
+    Write-Host ("  sparse cmap entries: {0} (expected {1})" -f $sparse, $entry.Expected) -ForegroundColor Cyan
 
-    if ($sparse -ne $chars.Count) {
+    if ($sparse -ne $entry.Expected) {
         Write-Host "  !! glyph count mismatch - did the Chinese characters survive the command line?" -ForegroundColor Red
         exit 1
     }

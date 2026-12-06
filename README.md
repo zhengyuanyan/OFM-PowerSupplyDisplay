@@ -1,58 +1,79 @@
 # OFM-PowerSupplyDisplay
 
 1.54 英寸 **ST7789（240×240，SPI）** 状态显示屏模块，基于 **LVGL 9.6**，界面全中文。
+界面移植自 `KNX_PSU_UI` 的 `src/ui/ui.c`（三页布局），并按 OpenKNX 的数据来源重写了数据层。
 
-用于 OpenKNX 的 SC8815 电源设备（本仓库配套 `OFM-SC8815PowerSupply`）：
-屏幕上下分屏，上半屏是**总线电源**、下半屏是**辅助电源**，各路显示
+用于 OpenKNX 的 SC8815 电源设备（本仓库配套 `OFM-SC8815PowerSupply`）。
 
-| 行 | 内容 | 数据来源 |
-|---|---|---|
-| 输入电压 | SC8815 ADIN | SC8815 |
-| 输入电流 | SC8815 内部 ADC（IBAT） | SC8815 |
-| 输出电压 | 输出侧测量 | INA238 |
-| 输出电流 | 输出侧测量 | INA238 |
-| 温度 | 板载温度传感器 | TMP102 |
+## 三页界面
 
-SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央弹出红色对话框逐条显示
-故障内容，多于 4 条每 3 秒翻页；**故障消失后自动关闭**。
+用两路 SC8815 的外部复位按键**短按翻页**：
 
-屏幕最左边还有一列 **A/B 输入电源供电状态**：一列向下分成两格（只是排版上与上下半屏对齐），
-分别显示 `A`、`B`；正在供电的那一路整格底色变**绿**，未供电为深灰。
-引脚（`include/hardware.h`）：
+| 按键 | 动作 |
+|---|---|
+| 总线侧复位按键 `OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN` | 上一页 |
+| 辅助侧复位按键 `OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN` | 下一页 |
 
-```c
-#define OPENKNX_BPS_INPUT_A_POWER_STATUS_PIN        27   // A 路输入电源供电状态
-#define OPENKNX_BPS_INPUT_A_POWER_STATUS_ACTIVE_ON  HIGH
-#define OPENKNX_BPS_INPUT_B_POWER_STATUS_PIN        28   // B 路输入电源供电状态
-#define OPENKNX_BPS_INPUT_B_POWER_STATUS_ACTIVE_ON  HIGH
+这两根线只读，不 `pinMode`、不消费事件：长按 3 s 的复位判定仍由
+`OFM-SC8815PowerSupply` 负责，本模块不会干扰它。
+背光因超时熄灭时，第一下按键只点亮屏幕、不翻页。
+
+### 第 0 页 · 主页
+
+上下两张卡片：**总线输出** / **辅助输出**，每张显示
+
+| 内容 | 数据来源 |
+|---|---|
+| 输出电压 / 输出电流 | 输出侧 INA238 |
+| 温度 | 该路板载温度传感器（TMP102，掉线时退回 INA238 内部温度） |
+| 负载条 / 负载% | 输出电流 ÷ ETS 里设置的额定电流 |
+| 额定值 | 总线 30 V / ETS 额定电流；辅助 ETS 额定电压 / 额定电流 |
+| 状态 | `ON`（绿）/ `OFF`（灰，输出未接通）/ `故障`（琥珀）/ `--`（无数据） |
+
+卡片右上角是这一路的温度 chip，底部一行是**当前输入电源电压**与 **NTC 最高温度**。
+
+### 第 1 页 · 温度监控
+
+* 大字：所有 NTC 通道里的**最高温度**，带 `正常` / `过温` / `无数据` 状态与进度条
+* 每路一行（`NTC1` … `NTC4`）：状态点、温度、进度条；路数由 `OFM-NtcSensor` 的
+  ETS 参数决定（0 路时显示“NTC 未启用”）
+* 迷你趋势：最近 30 分钟，每 150 秒一个采样点（1 px 折线，画的是最高温度）
+* 底部告警条：过温阈值（ETS 参数，默认 85 ℃）与总线 / 辅助两路板载温度
+
+### 第 2 页 · 系统信息
+
+设备型号（`HARDWARE_NAME`）、**KNX 设备地址**、输入切换（LTC4418）、两路额定值、
+温度检测（NTC + TMP102）、固件版本、运行时间。
+
+设备地址每秒从 KNX 栈读一次（`knx.individualAddress()`），下载 ETS 后不用重启就会跟着变；
+刚上电时先显示 `--`，等 KNX 栈从 EEPROM 恢复出地址后自动刷新
+（还没在 ETS 里编程的设备显示默认地址 `15.15.255`）。
+
+### 故障表现
+
+任一路的 `fault` / `alarm` 位非 0 时，主页该路状态变成**故障**（琥珀），顶栏也变成“故障”；
+NTC 超过告警阈值时温度页显示“过温”。**有故障 / 过温时背光不会因超时熄灭。**
+
+## NTC 温度
+
+**NTC 采样不在本模块里**，而是由独立的 [`OFM-NtcSensor`](https://github.com/zhengyuanyan/OFM-NtcSensor)
+模块负责（1..4 路，路数与过温阈值都在 ETS 里选）。本模块通过**可选依赖**读它：
+
+```cpp
+#if __has_include("NtcSensorModule.h")
+    #include "NtcSensorModule.h"
+    #define BPS_HAS_NTC_SENSOR 1
+#endif
 ```
 
-这两根线是**只读输入**，由板上电源检测逻辑驱动；没定义这些宏的板子自动不显示该列。
-状态变化时会打一条日志：`Display: input power A on, B off`，
-也可用 `disp info` 查看当前状态。
+没有这个库时温度页显示 `--` / “NTC 未启用”，其它功能照常。
+接线、Beta 参数与分压方向等配置见 `OFM-NtcSensor` 的 README。
 
-## 开机界面
-
-上电后先显示开机画面（约 2 秒，控制台 `disp boot` 可重播），然后自动进入数值界面：
-
-- 左上角是 **OpenKNX 标志**（`Open` / 绿色总线 / `KNX`，用 LVGL 图元绘制，不需要图片资源），
-  右侧是设备名 `SC8815` 与"电源显示"
-- 中间列出两路共 **6 颗芯片的初始化状态**：SC8815 / INA238 / TMP102 × 总线 / 辅助。
-  每行先显示 `检测中`（灰），再逐行揭开实际结果：`OK`（绿）/ `失败`（红）
-- 底部有进度条和总结：`正在检查芯片` → `初始化完成` / `初始化完成，有故障`
-
-开机界面显示期间不刷新数值、不弹报警对话框、也不触发背光超时；
-如果一直收不到电源模块的数据，最多 8 秒后也会自动进入数值界面。
-
-启动流程（全部在显示模块内部完成，`main.cpp` 不需要调用任何显示接口）：
-
-1. 背光保持关闭（软开关）初始化面板，ST7789 GRAM 里上一次运行的旧画面不会被照出来
-2. 建立并刷出开机界面，**这时才打开背光**
-3. 开机界面走完（约 2 秒）后才创建主界面并立即切换过去 —— 主界面对象在此之前根本不存在
+有 NTC 过温时，本模块会让**背光不再因超时熄灭**，顶栏和温度页同时变成“过温”。
 
 ## 硬件
 
-引脚全部在 `include/hardware.h` 的 `OPENKNX_BPS_DISPLAY_*` 宏里定义（本模块无硬编码引脚）：
+屏幕引脚全部在 `include/hardware.h` 的 `OPENKNX_BPS_DISPLAY_*` 宏里定义（本模块无硬编码引脚）：
 
 ```c
 #define OPENKNX_BPS_DISPLAY_SPI          SPI1
@@ -66,8 +87,7 @@ SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央�
 #define OPENKNX_BPS_DISPLAY_ROTATION     0
 ```
 
-**只写了 SPI + 背光，没有触摸**（该尺寸 ST7789 模块通常无触摸），
-所以报警对话框靠"故障消失自动关闭"，不需要确认操作。
+**只写了 SPI + 背光，没有触摸**，所以翻页完全靠上面两个按键。
 
 面板颜色/方向与实物不符时按现象调整（前两项可用控制台现场试，确认后再固化成宏）：
 
@@ -91,7 +111,7 @@ SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央�
      -I lib/OFM-PowerSupplyDisplay/src
    ```
 
-2. `src/main.cpp` 注册模块即可（开机界面 / 主界面切换由模块自己管理）：
+2. `src/main.cpp` 注册模块即可（界面创建由模块自己管理）：
 
    ```cpp
    #include "PowerSupplyDisplayModule.h"
@@ -99,7 +119,7 @@ SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央�
    ```
 
 3. 电源模块通过**可选依赖**推送数据（`__has_include("PowerSupplyDisplayModule.h")`），
-   本模块不反向依赖 SC8815 驱动、也不自己占用 I2C：
+   本模块不反向依赖 SC8815 驱动、也不占用 I2C / ADC（NTC 由 `OFM-NtcSensor` 采样）：
 
    ```cpp
    openknxPowerSupplyDisplayModule.setUnit(false /*bus*/, chipOk, inaOk, tempOk, outputOn,
@@ -109,7 +129,7 @@ SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央�
 
 > 注意：本目录必须是**独立的 git 仓库**（`git init` 过），
 > 否则 OGM-Common 的 `scripts/pio/prepare.py` 在生成 `include/versions.h` 时会报
-> `TypeError: can only concatenate str (not "bool") to str`。语其它 OFM 模块一致。
+> `TypeError: can only concatenate str (not "bool") to str`。与其它 OFM 模块一致。
 
 ## ETS 参数
 
@@ -117,30 +137,41 @@ SC8815 / INA238 / 温度传感器 / 输入电压出现故障时，屏幕中央�
 
 | 参数 | 说明 |
 |---|---|
-| 启用显示屏 | 否 = 不初始化 LVGL、背光关闭（硬件没有配屏的机型可以关掉） |
+| 启用显示屏 | 否 = 不跑 LVGL、背光关闭（硬件没有配屏的机型可以关掉） |
 | 背光亮度 | 10..100 %，PWM 占空比 |
-| 背光超时 | 常亮 / 10 秒 / 30 秒 / 60 秒 / 5 分钟；熄灭后遇报警、短按任一路 SC8815 复位按键、按 PROG 按键或 `disp on` 立刻点亮 |
+| 背光超时 | 常亮 / 10 秒 / 30 秒 / 60 秒 / 5 分钟；熄灭后遇到故障、短按任一路 SC8815 复位按键、按 PROG 按键或 `disp on` 立刻点亮 |
+
+主页的**额定电流 / 额定电压**直接读电源模块的 ETS 参数
+（`ParamBPS_SC8815BusCurrent` / `ParamBPS_SC8815AuxCurrent` / `ParamBPS_SC8815AuxVoltage`），
+没有这些参数时用 640 mA / 960 mA / 24 V。
 
 ## 控制台命令
 
 ```
 disp                    显示帮助
-disp info               屏幕状态 + 两路测量值
+disp info               屏幕状态 + 当前页 + NTC 路数 + 两路测量值
 disp on | off           开 / 关背光
 disp bright <1..100>    背光亮度
 disp invert on | off    屏幕反色
 disp rot <0..3>         屏幕方向
 disp timeout <0..3600>  背光超时秒数（0 = 常亮）
-disp test on | off      强制弹出全部 16 条报警文案（检查界面与字库）
-disp boot               重播开机界面（OpenKNX 图标 + 芯片初始化状态）
+disp page <0..2>        跳到指定页（0 主页 / 1 温度 / 2 系统）
 disp redraw             整屏强制重绘
 disp reset              面板参数恢复默认
 ```
 
 ## 中文字库
 
-`src/fonts/lv_font_ps_16.c` / `lv_font_ps_20.c` 是**生成物**，
-由 `tools/gen-fonts.ps1` 生成（只包含源码字符串里实际出现的汉字 + ASCII + `°`，约 133 个字）。
+`src/fonts/` 是**生成物**，由 `tools/gen-fonts.ps1` 生成（只包含源码字符串里实际出现的
+字符 + ASCII，约 126 个）：
+
+| 字库 | 用途 |
+|---|---|
+| `lv_font_ps_10` | 极小标注 |
+| `lv_font_ps_11` | 卡片标题 / 正文 |
+| `lv_font_ps_13` | 页面标题 |
+| `lv_font_ps_16` | 中号数值 |
+| `lv_font_ps_30` | 主数值（**只有** `.-/0-9`，30 px 汉字太占 flash） |
 
 **改了任何界面文案后必须重新生成**，否则新字会画成方框：
 
@@ -152,16 +183,16 @@ powershell -ExecutionPolicy Bypass -File tools\gen-fonts.ps1
 
 ## 注意：app 分区只有 1 MB
 
-RP2040 上留给固件的是 1 MB，LVGL 全开部件会直接链接溢出（实测溢出 48 KB）。
-所以 `src/lv_conf.h` 里**关掉了所有用不到的部件**（只留 `OBJ` + `LABEL` + 默认主题，
-并关了 flex/grid、simple/mono 主题）。当前占用约 **89 % flash / 45 % RAM**。
+RP2040 上留给固件的是 1 MB。`src/lv_conf.h` 里关掉了所有用不到的部件，
+只留 `OBJ` + `LABEL` + `BAR` + `LINE` + 默认主题（并关了 flex/grid、simple 主题）。
+当前占用约 **90 % flash / 61 % RAM**（LVGL 堆 80 KB，三页界面同时常驻）。
 要加新部件（表格、图表、按钮…）前请先确认放得下。
 
 ## 文件结构
 
 ```
-src/PowerSupplyDisplayModule.{h,cpp}   OpenKNX 模块：ETS 参数、报警判定、对话框驱动、控制台
-src/PowerSupplyDisplayUi.{h,cpp}       LVGL 界面：上下分屏布局、左侧 A/B 输入电源列、数值格式化、报警对话框、开机界面
+src/PowerSupplyDisplayModule.{h,cpp}   OpenKNX 模块：ETS 参数、翻页按键、NTC 采样、控制台
+src/PowerSupplyDisplayUi.{h,cpp}       LVGL 界面：三页布局、数值格式化、迷你趋势
 src/PowerSupplyDisplayPort.{h,cpp}     ST7789 + LVGL 移植：SPI、面板参数、背光、tick
 src/lv_conf.h                          LVGL 9.6 配置（含裁剪说明）
 src/fonts/                             生成的中文字库

@@ -2,688 +2,919 @@
 
 #include "PowerSupplyDisplayFonts.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 /* ============================================================================
- *  布局常量（单位 px，屏幕 240x240）
+ *  设计令牌 / 布局常量（单位 px，屏幕 240x240，坐标与效果图 1:1 对应）
  *
- *    ┌──┬──────────────────────────────┐
- *    │A │ 总线电源            正常 ●   │  y=1  .. 118   卡片（含标题栏 22）
- *    ├──┼──────────────────────────────┤
- *    │B │ 辅助电源            已关闭 ● │  y=121 .. 239
- *    └──┴──────────────────────────────┘
- *
- *  左侧 A/B 列宽 UI_LEFT_COL_W，卡片内：标题栏 22 + 5 行 x 19 = 117（<= 118）
- *  正在供电的那一路整格底色变绿。
+ *    ┌──────────────────────────────────────┐
+ *    │ K  KNX 总线电源            运行 ●    │  顶栏 25 px
+ *    ├──────────────────────────────────────┤
+ *    │ 总线输出 OUT      42℃ ● ON           │  卡片 220x88 （y = 31）
+ *    │ 30.2 V                     320 mA    │
+ *    │ ▓▓▓▓▓▓▓▓░░░░░░                       │
+ *    │ 负载 50%          额定 30V / 640mA   │
+ *    ├──────────────────────────────────────┤
+ *    │ 辅助输出 AUX      38℃ ● ON           │  卡片 220x88 （y = 125）
+ *    │ ...                                   │
+ *    ├──────────────────────────────────────┤
+ *    │ 输入 IN 30.1V · NTC 46℃              │
+ *    └──────────────────────────────────────┘
  * ========================================================================== */
-#define UI_SCREEN_W 240
-#define UI_SCREEN_H 240
 
-// 卡片（上下两半）
-#define UI_CARD_X 32
-#define UI_CARD_W (UI_SCREEN_W - UI_CARD_X - 2)
-#define UI_CARD_H 118
-#define UI_CARD_Y_BUS 1
-#define UI_CARD_Y_AUX 121
-#define UI_CARD_RADIUS 10
+#define UI_SCR_W 240
+#define UI_SCR_H 240
 
-#define UI_HEADER_H 22
-#define UI_ROW_H 19
-#define UI_ROW_FIRST_Y 23
-#define UI_ROW_COUNT 5
+/* 字体（由 tools/gen-fonts.ps1 生成） */
+#define F_TINY (&lv_font_ps_10) /* 极小标注 */
+#define F_SM (&lv_font_ps_11)   /* 卡片标题 / 正文 */
+#define F_MD (&lv_font_ps_13)   /* 页面标题 */
+#define F_LG (&lv_font_ps_16)   /* 中号数值 */
+#define F_NUM (&lv_font_ps_30)  /* 主数值（只有数字） */
 
-// 左侧 A/B 输入电源状态列（向内留 3px 边距，圆角显示）
-#define UI_LEFT_COL_W 30
-#define UI_INPUT_X 3
-#define UI_INPUT_W (UI_LEFT_COL_W - 6)
-#define UI_INPUT_RADIUS 9
+/* 颜色 */
+#define C_BG_TOP lv_color_hex(0x111A21)
+#define C_BG_BOT lv_color_hex(0x080C0F)
+#define C_CARD lv_color_hex(0x182128)
+#define C_CARD_DK lv_color_hex(0x111920)
+#define C_CARD_AUX lv_color_hex(0x15211D)
+#define C_CARD_AUX2 lv_color_hex(0x101916)
+#define C_LINE lv_color_hex(0x1E2A33)
+#define C_CYAN lv_color_hex(0x4FC3F7)
+#define C_MINT lv_color_hex(0x58E0A8)
+#define C_GREEN lv_color_hex(0x35D07F)
+#define C_AMBER lv_color_hex(0xFFB020)
+#define C_AMBER_HI lv_color_hex(0xFFC766)
+#define C_TXT lv_color_hex(0xEAF4FA)
+#define C_TXT2 lv_color_hex(0x8FA3B0)
+#define C_TXT3 lv_color_hex(0x657A88)
+#define C_TXT4 lv_color_hex(0x212121)
+#define C_TRACK lv_color_hex(0x1B252C)
+#define C_WARM_BG lv_color_hex(0x1E1A16)
+#define C_WARM_BG2 lv_color_hex(0x171310)
+#define C_WARM_LINE lv_color_hex(0x4A3A22)
 
-// 卡片内部（相对卡片）的列位置
-#define UI_COL_LABEL_X 6
-#define UI_COL_LABEL_W 62
-#define UI_COL_VALUE_X 70
-#define UI_COL_VALUE_W (UI_CARD_W - UI_COL_VALUE_X - 6)
+/* 迷你趋势图：12 个采样点，每 150 s 一个 = 30 分钟 */
+#define TREND_POINTS 12
+#define TREND_INTERVAL_MS (150u * 1000u)
+#define TREND_W 198
+#define TREND_H 26
 
-#define UI_FONT_SMALL (&lv_font_ps_16)
-#define UI_FONT_TITLE (&lv_font_ps_20)
+/* ============================================================================
+ *  对象句柄
+ * ========================================================================== */
 
-static const char *const cRowNames[UI_ROW_COUNT] = {"输入电压", "输入电流", "输出电压", "输出电流", "温度"};
-static const char *const cSideNames[2] = {"总线电源", "辅助电源"};
-static const char *const cStatusNames[] = {"无数据", "正常", "已关闭", "故障"};
+static lv_obj_t *sScreen[PowerSupplyDisplayPage_Count] = {nullptr};
+static uint8_t sPage = PowerSupplyDisplayPage_Home;
 
-// 状态索引
-enum UiStatus : uint8_t
+/* 主页 */
+struct HomeCard
 {
-    UiStatus_NoData = 0,
-    UiStatus_Ok,
-    UiStatus_Off,
-    UiStatus_Fault,
+    lv_obj_t *value;
+    lv_obj_t *unit;
+    lv_obj_t *current;
+    lv_obj_t *temp;
+    lv_obj_t *loadPct;
+    lv_obj_t *rated;
+    lv_obj_t *state;
+    lv_obj_t *stateDot;
+    lv_obj_t *bar;
 };
+static HomeCard sHome[2];
+static lv_obj_t *sHomeInput = nullptr;
+static lv_obj_t *sHomeStatus = nullptr;    /* 顶栏右上角文字 */
+static lv_obj_t *sHomeStatusDot = nullptr; /* 顶栏右上角状态点 */
 
-// 颜色
-#define UI_COL_BG lv_color_hex(0x0A0E14)          // 屏幕底色（近黑的深蓝）
-#define UI_COL_CARD_BG lv_color_hex(0x11161F)     // 卡片底色
-#define UI_COL_CARD_BORDER lv_color_hex(0x1F2937) // 卡片描边
-#define UI_COL_HEADER_BG lv_color_hex(0x18202C)   // 标题栏底色
-#define UI_COL_ROW_LINE lv_color_hex(0x1A2230)    // 行分隔线
-#define UI_COL_LABEL lv_color_hex(0x8FA3B8)       // 行标签
-#define UI_COL_VALUE lv_color_hex(0xF2F6FA)       // 数值
-#define UI_COL_VALUE_DIM lv_color_hex(0x5A6675)   // 无数值 / 输出关闭时的数值
-#define UI_COL_ACCENT_BUS lv_color_hex(0x4C8DFF)  // 总线侧强调色（蓝）
-#define UI_COL_ACCENT_AUX lv_color_hex(0xB07CFF)  // 辅助侧强调色（紫）
-#define UI_COL_OK lv_color_hex(0x39D353)
-#define UI_COL_OFF lv_color_hex(0x8A8A8A)
-#define UI_COL_FAULT lv_color_hex(0xFF4D4D)
+static char cHomeValue[2][8] = {{0}};
+static char cHomeCurrent[2][14] = {{0}};
+static char cHomeTemp[2][8] = {{0}};
+static char cHomePct[2][20] = {{0}};
+static char cHomeRated[2][28] = {{0}};
+static char cHomeState[2][10] = {{0}};
+static char cHomeInput[64] = {0};
+static char cHomeStatus[10] = {0};
+static int cHomeLoad[2] = {-1, -1};
+static int cHomeStateTone[2] = {-1, -1};
 
-// 报警对话框
-#define UI_COL_DIALOG_BG lv_color_hex(0x2A0B0B)
-#define UI_COL_DIALOG_BAND lv_color_hex(0x5A1616)
-#define UI_COL_DIALOG_BORDER lv_color_hex(0xFF3B30)
-#define UI_COL_DIALOG_HINT lv_color_hex(0xFFB0B0)
+/* 温度页 */
+static lv_obj_t *sTempMax = nullptr;       /* 最高温度大字 */
+static lv_obj_t *sTempMaxUnit = nullptr;   /* 后面的单位 */
+static lv_obj_t *sTempMaxState = nullptr;  /* 正常 / 过温 / 无数据 */
+static lv_obj_t *sTempMaxDot = nullptr;
+static lv_obj_t *sTempMaxBar = nullptr;
+static lv_obj_t *sTempCountLabel = nullptr; /* 卡片右下角"共 n 路" */
+static lv_obj_t *sTempAlarmLabel = nullptr; /* 底部告警条：阈值 */
+static lv_obj_t *sTempBoards = nullptr;     /* 底部告警条：两路板载温度 */
+static lv_obj_t *sTempStatus = nullptr;     /* 顶栏右上角文字 */
+static lv_obj_t *sTempStatusDot = nullptr;  /* 顶栏右上角状态点 */
+static lv_obj_t *sTempRow[DISPLAY_NTC_MAX] = {nullptr};
+static lv_obj_t *sTempRowDot[DISPLAY_NTC_MAX] = {nullptr};
+static lv_obj_t *sTempRowValue[DISPLAY_NTC_MAX] = {nullptr};
+static lv_obj_t *sTempRowBar[DISPLAY_NTC_MAX] = {nullptr};
+static lv_obj_t *sTempDisabled = nullptr;  /* 0 路时的提示 */
+static lv_obj_t *sTrendLine = nullptr;
+static lv_point_precise_t sTrendPts[TREND_POINTS];
+static int sTrendValue[TREND_POINTS];
+static uint32_t sTrendTimer = 0;
+static bool sTrendDirty = true;
 
-// 左侧 A/B 输入电源状态列
-#define UI_COL_INPUT_ON_BG lv_color_hex(0x12893F)
-#define UI_COL_INPUT_ON_BG2 lv_color_hex(0x1FB356) // 渐变下端
-#define UI_COL_INPUT_ON_BORDER lv_color_hex(0x2EE56E)
-#define UI_COL_INPUT_ON_TEXT lv_color_hex(0xFFFFFF)
-#define UI_COL_INPUT_OFF_BG lv_color_hex(0x151B24)
-#define UI_COL_INPUT_OFF_BORDER lv_color_hex(0x243040)
-#define UI_COL_INPUT_OFF_TEXT lv_color_hex(0x5A6675)
+static char cTempMax[8] = {0};
+static char cTempState[16] = {0};
+static char cTempCount[16] = {0};
+static char cTempAlarm[16] = {0};
+static char cTempBoards[32] = {0};
+static char cTempRowValue[DISPLAY_NTC_MAX][8] = {{0}};
+static char cTempStatus[16] = {0};
+static int cTempMaxBarVal = -1;
+static int cTempRowBarVal[DISPLAY_NTC_MAX] = {-1, -1, -1, -1};
+static int cTempTone = -1;
+static int cTempRowTone[DISPLAY_NTC_MAX] = {-1, -1, -1, -1};
+static uint8_t cTempRowCount = 0xFF;
 
-// 开机界面
-#define UI_COL_BOOT_GREEN lv_color_hex(0x4CB944) // OpenKNX 标志里的绿色
-
-static lv_obj_t *sValueLabel[2][UI_ROW_COUNT] = {{nullptr}};
-static lv_obj_t *sStatusLabel[2] = {nullptr};
-static lv_obj_t *sStatusDot[2] = {nullptr};
-static char sValueCache[2][UI_ROW_COUNT][24] = {{{0}}};
-static char sStatusCache[2][16] = {{0}};
-static uint8_t sValueTone[2][UI_ROW_COUNT] = {{0}}; // 0 = 暗, 1 = 亮（避免重复设置样式）
-
-// 左侧 A/B 输入电源状态格（索引 0 = A 路，1 = B 路）
-static lv_obj_t *sInputBox[2] = {nullptr};
-static lv_obj_t *sInputLabel[2] = {nullptr};
-static bool sInputOn[2] = {false, false};
-static bool sInputValid = false;
-
-static lv_obj_t *sAlarmRoot = nullptr;
-static lv_obj_t *sAlarmTitle = nullptr;
-static lv_obj_t *sAlarmBody = nullptr;
-static char sAlarmBodyCache[256] = {0};
-
-// 开机界面（显示在主屏幕上；主界面在它结束后才建立）
-static lv_obj_t *sBootRoot = nullptr;
-static lv_obj_t *sBootChipDot[DISPLAY_BOOT_CHIP_COUNT] = {nullptr};
-static lv_obj_t *sBootChipState[DISPLAY_BOOT_CHIP_COUNT] = {nullptr};
-static lv_obj_t *sBootProgressFill = nullptr;
-static lv_obj_t *sBootFooter = nullptr;
-static DisplayBootState sBootChipShown[DISPLAY_BOOT_CHIP_COUNT] = {DisplayBoot_Pending};
-static uint8_t sBootProgressShown = 0xFF;
-static char sBootFooterCache[32] = {0};
-
-/* ============================================================================
- *  数值格式化
- * ========================================================================== */
-
-/// 定点输出，例如 scaled=28950, decimals=1, unit="V" -> "28.9 V"
-static void formatFixed(char *out, size_t outSize, int32_t scaled, uint8_t decimals, const char *unit)
-{
-    const bool negative = scaled < 0;
-    const uint32_t v = (uint32_t)(negative ? -scaled : scaled);
-    const char *sign = negative ? "-" : "";
-
-    if (decimals == 2)
-        snprintf(out, outSize, "%s%u.%02u %s", sign, (unsigned)(v / 100u), (unsigned)(v % 100u), unit);
-    else if (decimals == 1)
-        snprintf(out, outSize, "%s%u.%u %s", sign, (unsigned)(v / 10u), (unsigned)(v % 10u), unit);
-    else
-        snprintf(out, outSize, "%s%u %s", sign, (unsigned)v, unit);
-}
-
-/// 电压统一用 V + 1 位小数（输入 18..32 V、输出 24..30 V）
-static void formatVoltage(char *out, size_t outSize, float mV)
-{
-    formatFixed(out, outSize, (int32_t)lroundf(mV / 100.0f), 1, "V");
-}
-
-/// 电流统一用 A + 2 位小数（10 mA 分辨率）
-static void formatCurrent(char *out, size_t outSize, float mA)
-{
-    formatFixed(out, outSize, (int32_t)lroundf(mA / 10.0f), 2, "A");
-}
-
-static void formatTemperature(char *out, size_t outSize, float celsius)
-{
-    formatFixed(out, outSize, (int32_t)lroundf(celsius * 10.0f), 1, "°C");
-}
+/* 系统页 */
+static lv_obj_t *sSysRow[7] = {nullptr};
+static lv_obj_t *sSysAddress = nullptr;
+static lv_obj_t *sSysBus = nullptr;
+static lv_obj_t *sSysAux = nullptr;
+static lv_obj_t *sSysUptime = nullptr;
+static char cSysAddress[20] = {0};
+static char cSysBus[24] = {0};
+static char cSysAux[24] = {0};
+static char cSysUptime[20] = {0};
 
 /* ============================================================================
- *  静态界面
+ *  基础封装
  * ========================================================================== */
 
-static lv_obj_t *createLabel(lv_obj_t *parent, const char *text, const lv_font_t *font, lv_color_t color,
-                             int32_t x, int32_t y, int32_t w, int32_t h, lv_text_align_t align)
+static lv_obj_t *mkObj(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h)
 {
-    lv_obj_t *label = lv_label_create(parent);
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_set_scrollable(o, false);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    return o;
+}
+
+static lv_obj_t *mkLab(lv_obj_t *parent, int32_t x, int32_t y, const lv_font_t *font, lv_color_t color,
+                       const char *text)
+{
+    lv_obj_t *l = lv_label_create(parent);
+    lv_label_set_text(l, text);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_CLIP);
+    lv_obj_set_pos(l, x, y);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, color, 0);
+    return l;
+}
+
+/// 右对齐、定宽的标签（高度随内容，避免汉字上下被裁掉）
+static lv_obj_t *mkLabRight(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, const lv_font_t *font,
+                            lv_color_t color, const char *text)
+{
+    lv_obj_t *l = mkLab(parent, x, y, font, color, text);
+    lv_obj_set_width(l, w);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+    return l;
+}
+
+static lv_obj_t *mkScreen(void)
+{
+    lv_obj_t *s = lv_obj_create(NULL);
+    lv_obj_remove_style_all(s);
+    lv_obj_set_scrollable(s, false);
+    lv_obj_set_style_radius(s, 0, 0);
+    lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s, C_BG_TOP, 0);
+    lv_obj_set_style_bg_grad_color(s, C_BG_BOT, 0);
+    lv_obj_set_style_bg_grad_dir(s, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_text_font(s, F_SM, 0);
+    lv_obj_set_style_text_color(s, C_TXT, 0);
+    return s;
+}
+
+static lv_obj_t *mkCard(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h, lv_color_t bg,
+                        lv_color_t bg2, lv_color_t border)
+{
+    lv_obj_t *o = mkObj(parent, x, y, w, h);
+    lv_obj_set_style_radius(o, 8, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(o, bg, 0);
+    lv_obj_set_style_bg_grad_color(o, bg2, 0);
+    lv_obj_set_style_bg_grad_dir(o, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_border_color(o, border, 0);
+    return o;
+}
+
+static lv_obj_t *mkDot(lv_obj_t *parent, int32_t x, int32_t y, lv_color_t color)
+{
+    lv_obj_t *o = mkObj(parent, x, y, 5, 5);
+    lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(o, color, 0);
+    return o;
+}
+
+/// 小胶囊标签（温度 chip），返回里面的文字标签
+static lv_obj_t *mkChip(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, const char *text, lv_color_t color)
+{
+    lv_obj_t *o = mkObj(parent, x, y, w, 18);
+    lv_obj_set_style_radius(o, 4, 0);
+    lv_obj_set_style_bg_opa(o, 26, 0);
+    lv_obj_set_style_bg_color(o, color, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_border_color(o, color, 0);
+    lv_obj_t *l = mkLab(o, 0, 0, F_MD, color, text);
+    lv_obj_set_width(l, w);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(l);
+    return l;
+}
+
+/// 进度条（LVGL 的 bar 部件，只用圆角 + 纯色，没有额外装饰）
+static lv_obj_t *mkBar(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h, lv_color_t indicator,
+                       int32_t value)
+{
+    lv_obj_t *b = lv_bar_create(parent);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_size(b, w, h);
+    lv_bar_set_range(b, 0, 100);
+    lv_bar_set_value(b, value, LV_ANIM_OFF);
+    lv_obj_set_style_radius(b, h / 2, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(b, C_TRACK, LV_PART_MAIN);
+    lv_obj_set_style_radius(b, h / 2, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(b, indicator, LV_PART_INDICATOR);
+    return b;
+}
+
+/// 状态点紧贴状态文字左侧（文字宽度随内容变化，改完文案后要重新对齐）
+static void alignStatusDot(lv_obj_t *dot, lv_obj_t *label)
+{
+    if (dot != nullptr && label != nullptr)
+        lv_obj_align_to(dot, label, LV_ALIGN_OUT_LEFT_MID, -4, 0);
+}
+
+/// 顶栏：Logo + 标题 + 右侧状态点与文字 + 分隔线
+/// @param statusDot 非空时返回状态点句柄，供文案变化后重新对齐
+static lv_obj_t *mkTopbar(lv_obj_t *screen, const char *title, const char *right, lv_color_t rightColor,
+                          lv_obj_t **statusDot = nullptr)
+{
+    lv_obj_t *bar = mkObj(screen, 0, 0, UI_SCR_W, 26);
+
+    lv_obj_t *logo = mkObj(bar, 0, 0, 20, 20);
+    lv_obj_align(logo, LV_ALIGN_LEFT_MID, 11, 0);
+    lv_obj_set_style_radius(logo, 3, 0);
+    lv_obj_set_style_bg_opa(logo, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(logo, lv_color_hex(0x76FF03), 0);
+    lv_obj_t *kl = mkLab(logo, 0, 0, F_TINY, C_TXT4, "PSU");
+    lv_obj_center(kl);
+
+    lv_obj_t *heading = mkLab(bar, 0, 0, F_SM, C_TXT3, title);
+    lv_obj_align(heading, LV_ALIGN_LEFT_MID, 38, 0);
+
+    // 文字按内容自适应宽度并右对齐，状态点再贴着它的左边
+    lv_obj_t *r = mkLab(bar, 0, 0, F_TINY, rightColor, right);
+    lv_obj_align(r, LV_ALIGN_RIGHT_MID, -11, 0);
+
+    lv_obj_t *dot = mkDot(bar, 0, 0, C_GREEN);
+    alignStatusDot(dot, r);
+    if (statusDot != nullptr)
+        *statusDot = dot;
+
+    lv_obj_t *ln = mkObj(bar, 0, 25, UI_SCR_W, 1);
+    lv_obj_set_style_bg_opa(ln, 16, 0);
+    lv_obj_set_style_bg_color(ln, lv_color_hex(0xFFFFFF), 0);
+    return r;
+}
+
+/* ============================================================================
+ *  文本缓存（值没变就不碰 LVGL）
+ * ========================================================================== */
+
+static bool setText(lv_obj_t *label, char *cache, size_t cacheSize, const char *text)
+{
+    if (cache[0] != 0 && strncmp(cache, text, cacheSize - 1) == 0)
+        return false;
+    strncpy(cache, text, cacheSize - 1);
+    cache[cacheSize - 1] = 0;
     lv_label_set_text(label, text);
-    lv_obj_set_style_text_font(label, font, 0);
-    lv_obj_set_style_text_color(label, color, 0);
-    lv_obj_set_style_text_align(label, align, 0);
-    lv_obj_set_pos(label, x, y);
-    lv_obj_set_size(label, w, h);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
-    return label;
+    return true;
 }
 
-/// 圆角实心块（用作卡片 / 强调条 / 状态点 / 行分隔线）
-static lv_obj_t *createBlock(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h, lv_color_t color,
-                             int32_t radius)
+/// 大数值后面的单位标签紧跟在数值右边（数值宽度变化时要重新对齐）
+static void alignUnit(lv_obj_t *unit, lv_obj_t *value, int32_t dx)
 {
-    lv_obj_t *obj = lv_obj_create(parent);
-    lv_obj_remove_style_all(obj);
-    lv_obj_set_pos(obj, x, y);
-    lv_obj_set_size(obj, w, h);
-    lv_obj_set_style_bg_color(obj, color, 0);
-    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(obj, radius, 0);
-    lv_obj_set_style_border_width(obj, 0, 0);
-    lv_obj_set_scrollable(obj, false);
-    return obj;
+    if (unit != nullptr && value != nullptr)
+        lv_obj_align_to(unit, value, LV_ALIGN_OUT_RIGHT_BOTTOM, dx, -1);
 }
 
-static void createHalf(uint8_t side, int32_t cardY)
+static void setBar(lv_obj_t *bar, int *cache, int32_t value)
 {
-    lv_obj_t *screen = lv_screen_active();
-    const lv_color_t accent = (side == 0) ? UI_COL_ACCENT_BUS : UI_COL_ACCENT_AUX;
+    if (*cache == value)
+        return;
+    *cache = value;
+    lv_bar_set_value(bar, value, LV_ANIM_OFF);
+}
 
-    // 卡片：深色圆角 + 细描边
-    lv_obj_t *card = lv_obj_create(screen);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, UI_CARD_X, cardY);
-    lv_obj_set_size(card, UI_CARD_W, UI_CARD_H);
-    lv_obj_set_style_bg_color(card, UI_COL_CARD_BG, 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_border_color(card, UI_COL_CARD_BORDER, 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_scrollable(card, false);
+/* ============================================================================
+ *  数值格式化（定点，避免依赖浮点 printf）
+ * ========================================================================== */
 
-    // 标题栏：略亮的底色 + 顶部同色圆角（盖住卡片上圆角）
-    lv_obj_t *header = lv_obj_create(card);
-    lv_obj_remove_style_all(header);
-    lv_obj_set_pos(header, 1, 1);
-    lv_obj_set_size(header, UI_CARD_W - 2, UI_HEADER_H);
-    lv_obj_set_style_bg_color(header, UI_COL_HEADER_BG, 0);
-    lv_obj_set_style_bg_opa(header, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(header, UI_CARD_RADIUS - 1, 0);
-    lv_obj_set_scrollable(header, false);
+/// 电压："30.2"
+static void fmtVoltage(char *out, size_t outSize, float mV)
+{
+    int32_t v = (int32_t)((mV + 50.0f) / 100.0f);
+    if (v < 0)
+        v = 0;
+    snprintf(out, outSize, "%d.%d", (int)(v / 10), (int)(v % 10));
+}
 
-    // 强调条：这一侧的主题色
-    createBlock(header, 4, 6, 3, 10, accent, 2);
+/// 输出电流：总线 / 辅助统一用 mA
+static void fmtMilliAmp(char *out, size_t outSize, float mA)
+{
+    if (mA < 0.0f)
+        mA = 0.0f;
+    snprintf(out, outSize, "%u mA", (unsigned)(mA + 0.5f));
+}
 
-    createLabel(header, cSideNames[side], UI_FONT_TITLE, UI_COL_VALUE, 12, 0, 100, UI_HEADER_H,
-                LV_TEXT_ALIGN_LEFT);
+/// 温度："46"
+static void fmtTemp(char *out, size_t outSize, float celsius)
+{
+    snprintf(out, outSize, "%d", (int)(celsius + 0.5f));
+}
 
-    // 状态文字（右对齐）+ 前面的小圆点
-    sStatusLabel[side] = createLabel(header, cStatusNames[UiStatus_NoData], UI_FONT_SMALL, UI_COL_OFF,
-                                     UI_CARD_W - 66, 0, 56, UI_HEADER_H, LV_TEXT_ALIGN_RIGHT);
-    strncpy(sStatusCache[side], cStatusNames[UiStatus_NoData], sizeof(sStatusCache[side]) - 1);
-    sStatusDot[side] = createBlock(header, UI_CARD_W - 78, 7, 8, 8, UI_COL_OFF, LV_RADIUS_CIRCLE);
+/// 所有有效 NTC 通道里的最高温度；没有有效通道时返回 false
+static bool ntcHighest(const PowerSupplyDisplayPageData &d, float *celsius)
+{
+    bool found = false;
+    float highest = 0.0f;
 
-    // 5 行数值（行之间一条极淡的分隔线）
-    for (uint8_t i = 0; i < UI_ROW_COUNT; i++)
+    for (uint8_t i = 0; i < d.ntcCount && i < DISPLAY_NTC_MAX; i++)
     {
-        const int32_t y = UI_ROW_FIRST_Y + (int32_t)i * UI_ROW_H;
-
-        if (i > 0)
-            createBlock(card, 6, y - 1, UI_CARD_W - 12, 1, UI_COL_ROW_LINE, 0);
-
-        createLabel(card, cRowNames[i], UI_FONT_SMALL, UI_COL_LABEL, UI_COL_LABEL_X, y, UI_COL_LABEL_W, UI_ROW_H,
-                    LV_TEXT_ALIGN_LEFT);
-        sValueLabel[side][i] = createLabel(card, "--", UI_FONT_SMALL, UI_COL_VALUE_DIM, UI_COL_VALUE_X, y,
-                                          UI_COL_VALUE_W, UI_ROW_H, LV_TEXT_ALIGN_RIGHT);
-        strncpy(sValueCache[side][i], "--", sizeof(sValueCache[side][i]) - 1);
+        if (!d.ntcOk[i])
+            continue;
+        if (!found || d.ntcTemperatureC[i] > highest)
+        {
+            highest = d.ntcTemperatureC[i];
+            found = true;
+        }
     }
+
+    if (found && celsius != nullptr)
+        *celsius = highest;
+    return found;
 }
 
-/**
- * @brief 左侧 A/B 输入电源状态列：一列向下分成两格，圆角 + 描边
- *
- * A / B 是两路输入电源（不是总线/辅助通道），两格只是排版上与上下卡片对齐；
- * 正在供电的那一格底色变绿（带渐变与高亮描边），未供电为深灰。
- */
-static void createInputColumn()
+/* ============================================================================
+ *  第 0 页：主页
+ * ========================================================================== */
+
+static void buildHomeCard(lv_obj_t *screen, int32_t y, bool aux)
 {
-    lv_obj_t *screen = lv_screen_active();
-    static const char *const names[2] = {"A", "B"};
-    const int32_t ys[2] = {UI_CARD_Y_BUS, UI_CARD_Y_AUX};
+    const uint8_t side = aux ? 1u : 0u;
+    lv_obj_t *c = mkCard(screen, 10, y, 220, 88, aux ? C_CARD_AUX : C_CARD, aux ? C_CARD_AUX2 : C_CARD_DK,
+                         aux ? lv_color_hex(0x223430) : C_LINE);
+    const lv_color_t accent = aux ? C_MINT : C_CYAN;
+
+    mkLab(c, 9, 2, F_SM, C_TXT2, aux ? "辅助输出" : "总线输出");
+    mkLab(c, 62, 2, F_SM, C_TXT3, aux ? "AUX" : "BUS");
+
+    sHome[side].temp = mkChip(c, 112, 1, 40, "--℃", C_AMBER);
+
+    // 状态点与状态文字以温度胶囊为基准垂直居中（胶囊高度变化时自动跟随）
+    lv_obj_t *chip = lv_obj_get_parent(sHome[side].temp);
+    sHome[side].stateDot = mkDot(c, 0, 0, C_GREEN);
+    lv_obj_align_to(sHome[side].stateDot, chip, LV_ALIGN_OUT_RIGHT_MID, 29, 0);
+    sHome[side].state = mkLab(c, 0, 0, F_TINY, C_GREEN, "OFF");
+    lv_obj_align_to(sHome[side].state, chip, LV_ALIGN_OUT_RIGHT_MID, 37, 0);
+
+    sHome[side].value = mkLab(c, 9, 25, F_NUM, C_TXT, "--");
+    sHome[side].unit = mkLab(c, 0, 0, F_SM, accent, "V");
+    alignUnit(sHome[side].unit, sHome[side].value, 2);
+
+    sHome[side].current = mkLabRight(c, 120, 35, 91, F_MD, C_TXT, "--");
+
+    sHome[side].bar = mkBar(c, 9, 60, 202, 5, accent, 0);
+
+    sHome[side].loadPct = mkLab(c, 9, 70, F_TINY, C_TXT3, "负载 --%");
+    sHome[side].rated = mkLabRight(c, 101, 70, 110, F_TINY, C_TXT3, "");
+}
+
+static lv_obj_t *buildHome(void)
+{
+    lv_obj_t *s = mkScreen();
+    sHomeStatus = mkTopbar(s, "总线电源", "运行", C_GREEN, &sHomeStatusDot);
+
+    buildHomeCard(s, 31, false);
+    buildHomeCard(s, 125, true);
+
+    sHomeInput = mkLab(s, 10, 218, F_SM, C_TXT3, "");
+    lv_obj_set_width(sHomeInput, 220);
+    return s;
+}
+
+static void updateHome(const PowerSupplyDisplayPageData &d)
+{
+    static const bool auxSide[2] = {false, true};
 
     for (uint8_t i = 0; i < 2; i++)
     {
-        lv_obj_t *box = lv_obj_create(screen);
-        lv_obj_remove_style_all(box);
-        lv_obj_set_pos(box, UI_INPUT_X, ys[i]);
-        lv_obj_set_size(box, UI_INPUT_W, UI_CARD_H);
-        lv_obj_set_style_bg_color(box, UI_COL_INPUT_OFF_BG, 0);
-        lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(box, UI_INPUT_RADIUS, 0);
-        lv_obj_set_style_border_color(box, UI_COL_INPUT_OFF_BORDER, 0);
-        lv_obj_set_style_border_width(box, 1, 0);
-        lv_obj_set_scrollable(box, false);
-        sInputBox[i] = box;
+        const PowerSupplyDisplayValues &v = d.unit[i];
+        const bool aux = auxSide[i];
+        char buffer[24];
 
-        sInputLabel[i] = createLabel(box, names[i], UI_FONT_TITLE, UI_COL_INPUT_OFF_TEXT, 0, 0, UI_INPUT_W,
-                                     UI_HEADER_H, LV_TEXT_ALIGN_CENTER);
-        lv_obj_center(sInputLabel[i]); // 横向居中 + 纵向居中
+        if (v.valid)
+        {
+            fmtVoltage(buffer, sizeof(buffer), v.outputVoltage_mV);
+            if (setText(sHome[i].value, cHomeValue[i], sizeof(cHomeValue[i]), buffer))
+                alignUnit(sHome[i].unit, sHome[i].value, 2);
+
+            fmtMilliAmp(buffer, sizeof(buffer), v.outputCurrent_mA);
+            setText(sHome[i].current, cHomeCurrent[i], sizeof(cHomeCurrent[i]), buffer);
+
+            fmtTemp(buffer, sizeof(buffer), v.temperatureC);
+            strncat(buffer, "℃", sizeof(buffer) - strlen(buffer) - 1);
+            setText(sHome[i].temp, cHomeTemp[i], sizeof(cHomeTemp[i]), buffer);
+        }
+        else
+        {
+            if (setText(sHome[i].value, cHomeValue[i], sizeof(cHomeValue[i]), "--"))
+                alignUnit(sHome[i].unit, sHome[i].value, 2);
+            setText(sHome[i].current, cHomeCurrent[i], sizeof(cHomeCurrent[i]), "--");
+            setText(sHome[i].temp, cHomeTemp[i], sizeof(cHomeTemp[i]), "--℃");
+        }
+
+        // 负载：输出电流 / ETS 额定电流
+        const uint16_t rated = aux ? d.ratedAux_mA : d.ratedBus_mA;
+        int32_t load = 0;
+        if (v.valid && rated > 0)
+        {
+            load = (int32_t)((v.outputCurrent_mA * 100.0f) / (float)rated + 0.5f);
+            if (load > 100)
+                load = 100;
+        }
+        if (load < 0)
+            load = 0;
+        setBar(sHome[i].bar, &cHomeLoad[i], load);
+
+        snprintf(buffer, sizeof(buffer), "负载 %d%%", (int)load);
+        setText(sHome[i].loadPct, cHomePct[i], sizeof(cHomePct[i]), buffer);
+
+        // 额定值（随 ETS 参数变化）
+        if (aux)
+            snprintf(buffer, sizeof(buffer), "额定 %uV / %umA", (unsigned)d.ratedAux_V, (unsigned)d.ratedAux_mA);
+        else
+            snprintf(buffer, sizeof(buffer), "额定 29V / %umA", (unsigned)d.ratedBus_mA);
+
+        setText(sHome[i].rated, cHomeRated[i], sizeof(cHomeRated[i]), buffer);
+
+        // 状态：正常 / 关闭 / 故障 / 无数据
+        const char *state = "OFF";
+        int tone = 0; // 0 = 灰, 1 = 绿, 2 = 琥珀
+        if (!v.valid)
+        {
+            state = "--";
+            tone = 0;
+        }
+        else if (v.fault != 0 || v.alarm != 0)
+        {
+            state = "故障";
+            tone = 2;
+        }
+        else if (v.outputOn)
+        {
+            state = "ON";
+            tone = 1;
+        }
+
+        if (cHomeStateTone[i] != tone)
+        {
+            cHomeStateTone[i] = tone;
+            const lv_color_t color = (tone == 1) ? C_GREEN : (tone == 2) ? C_AMBER
+                                                                         : C_TXT3;
+            lv_obj_set_style_text_color(sHome[i].state, color, 0);
+            lv_obj_set_style_bg_color(sHome[i].stateDot, color, 0);
+        }
+        setText(sHome[i].state, cHomeState[i], sizeof(cHomeState[i]), state);
+    }
+
+    // 底部：当前输入 + 所有 NTC 通道里的最高温度
+    char buffer[64];
+    char volt[8];
+    char ntc[12];
+
+    if (d.inputVoltage_mV > 1.0f) // 还没收到数据时 ADIN 是 0，别显示 0.0V
+        fmtVoltage(volt, sizeof(volt), d.inputVoltage_mV);
+    else
+        snprintf(volt, sizeof(volt), "--");
+
+    float ntcC = 0.0f;
+    if (ntcHighest(d, &ntcC))
+        fmtTemp(ntc, sizeof(ntc), ntcC);
+    else
+        snprintf(ntc, sizeof(ntc), "--");
+
+    if (d.inputAOn)
+        snprintf(buffer, sizeof(buffer), "INA %sV · NTC %s℃", volt, ntc);
+    else if (d.inputBOn)
+        snprintf(buffer, sizeof(buffer), "INB %sV · NTC %s℃", volt, ntc);
+    else
+        snprintf(buffer, sizeof(buffer), "IN -- · NTC %s℃", ntc);
+
+    setText(sHomeInput, cHomeInput, sizeof(cHomeInput), buffer);
+
+    // 顶栏状态
+    const char *status = d.anyFault ? "故障" : "运行";
+    const lv_color_t color = d.anyFault ? C_AMBER : C_GREEN;
+    if (strncmp(cHomeStatus, status, sizeof(cHomeStatus) - 1) != 0)
+    {
+        strncpy(cHomeStatus, status, sizeof(cHomeStatus) - 1);
+        lv_label_set_text(sHomeStatus, status);
+        lv_obj_set_style_text_color(sHomeStatus, color, 0);
+        alignStatusDot(sHomeStatusDot, sHomeStatus);
     }
 }
 
-void displayUiBegin()
+/* ============================================================================
+ *  第 1 页：温度监控
+ * ========================================================================== */
+
+static void trendReset(float celsius, bool valid)
 {
-    // 主界面只在开机界面结束后建立；重播开机界面时不要重建（保留原有数值）
-    if (sValueLabel[0][0] != nullptr)
+    int value = valid ? (int)(celsius + 0.5f) : 25;
+    if (value < 0)
+        value = 0;
+    if (value > 120)
+        value = 120;
+    for (uint8_t i = 0; i < TREND_POINTS; i++)
+        sTrendValue[i] = value;
+    sTrendTimer = lv_tick_get();
+    sTrendDirty = true;
+}
+
+static void trendPush(float celsius, bool valid)
+{
+    if (lv_tick_elaps(sTrendTimer) < TREND_INTERVAL_MS)
+        return;
+    sTrendTimer = lv_tick_get();
+
+    for (uint8_t i = 0; i < TREND_POINTS - 1; i++)
+        sTrendValue[i] = sTrendValue[i + 1];
+
+    int value = valid ? (int)(celsius + 0.5f) : sTrendValue[TREND_POINTS - 2];
+    if (value < 0)
+        value = 0;
+    if (value > 120)
+        value = 120;
+    sTrendValue[TREND_POINTS - 1] = value;
+    sTrendDirty = true;
+}
+
+static void trendRedraw(void)
+{
+    for (uint8_t i = 0; i < TREND_POINTS; i++)
+    {
+        // 20..88 ℃ 映射到 24..0 px
+        int32_t y = TREND_H - (sTrendValue[i] - 20) * TREND_H / 68;
+        if (y < 0)
+            y = 0;
+        if (y > TREND_H)
+            y = TREND_H;
+        sTrendPts[i].x = (lv_value_precise_t)(i * TREND_W / (TREND_POINTS - 1));
+        sTrendPts[i].y = (lv_value_precise_t)y;
+    }
+    lv_line_set_points(sTrendLine, sTrendPts, TREND_POINTS);
+}
+
+static lv_obj_t *buildTemp(void)
+{
+    lv_obj_t *s = mkScreen();
+    sTempStatus = mkTopbar(s, "温度监控", "NTC 正常", C_GREEN, &sTempStatusDot);
+
+    /* 顶部：所有 NTC 通道里的最高温度 */
+    lv_obj_t *c = mkCard(s, 10, 30, 220, 66, C_WARM_BG, C_WARM_BG2, C_WARM_LINE);
+    mkLab(c, 9, 2, F_SM, lv_color_hex(0xB9CBD6), "NTC 最高温度");
+
+    sTempMax = mkLab(c, 9, 13, F_NUM, lv_color_hex(0xFFF4E2), "--");
+    sTempMaxUnit = mkLab(c, 0, 0, F_SM, C_AMBER_HI, "℃");
+    alignUnit(sTempMaxUnit, sTempMax, 2);
+
+    // 状态点与状态文字共享同一条垂直中心线
+    sTempMaxState = mkLab(c, 0, 0, F_TINY, C_GREEN, "--");
+    lv_obj_align(sTempMaxState, LV_ALIGN_TOP_RIGHT, -9, 3);
+    sTempMaxDot = mkDot(c, 0, 0, C_GREEN);
+    alignStatusDot(sTempMaxDot, sTempMaxState);
+
+    sTempMaxBar = mkBar(c, 9, 50, 202, 4, C_AMBER, 0);
+
+    mkLab(c, 9, 56, F_TINY, C_TXT2, "NTC 10k · B3950");
+    sTempCountLabel = mkLabRight(c, 120, 56, 91, F_TINY, C_TXT3, "");
+
+    /* 每路一行：状态点 / NTCn / 进度条 / 温度 */
+    static const char *const rowNames[DISPLAY_NTC_MAX] = {"NTC1", "NTC2", "NTC3", "NTC4"};
+    for (uint8_t i = 0; i < DISPLAY_NTC_MAX; i++)
+    {
+        lv_obj_t *row = mkObj(s, 10, 100 + (int32_t)i * 17, 220, 17);
+        sTempRow[i] = row;
+
+        sTempRowDot[i] = mkDot(row, 3, 6, C_TXT3);
+        mkLab(row, 12, 1, F_TINY, C_TXT2, rowNames[i]);
+        sTempRowBar[i] = mkBar(row, 50, 7, 86, 4, C_GREEN, 0);
+        sTempRowValue[i] = mkLabRight(row, 146, 0, 72, F_SM, C_TXT, "--");
+    }
+
+    sTempDisabled = mkLab(s, 10, 134, F_SM, C_TXT3, "NTC 未启用（ETS：NTC 路数）");
+    lv_obj_set_hidden(sTempDisabled, true);
+
+    /* 迷你趋势（1 px 折线，12 个点 = 近 30 分钟，曲线画的是最高温度） */
+    sTrendLine = lv_line_create(s);
+    lv_obj_remove_style_all(sTrendLine);
+    lv_obj_set_pos(sTrendLine, 12, 184);
+    lv_obj_set_style_line_width(sTrendLine, 1, 0);
+    lv_obj_set_style_line_color(sTrendLine, C_AMBER, 0);
+    lv_obj_set_style_line_rounded(sTrendLine, true, 0);
+    trendReset(25.0f, false);
+    trendRedraw();
+
+    mkLabRight(s, 150, 170, 78, F_TINY, C_TXT3, "近 30 分钟");
+
+    /* 底部：过温阈值 + 两路板载温度 */
+    lv_obj_t *ab = mkCard(s, 10, 214, 220, 18, lv_color_hex(0x241D14), lv_color_hex(0x1D1711), C_WARM_LINE);
+    mkLab(ab, 9, 2, F_TINY, C_TXT2, "过温阈值");
+    sTempAlarmLabel = mkLab(ab, 66, 2, F_TINY, C_AMBER_HI, "");
+    sTempBoards = mkLabRight(ab, 110, 2, 101, F_TINY, C_TXT3, "");
+    return s;
+}
+
+static void updateTemp(const PowerSupplyDisplayPageData &d)
+{
+    char buffer[24];
+
+    /* ---- 通道行：路数变化时才动 HIDDEN 标记 ---- */
+    if (cTempRowCount != d.ntcCount)
+    {
+        cTempRowCount = d.ntcCount;
+        for (uint8_t i = 0; i < DISPLAY_NTC_MAX; i++)
+        {
+            if (i < d.ntcCount)
+                lv_obj_set_hidden(sTempRow[i], false);
+            else
+                lv_obj_set_hidden(sTempRow[i], true);
+        }
+
+        if (d.ntcCount == 0)
+            lv_obj_set_hidden(sTempDisabled, false);
+        else
+            lv_obj_set_hidden(sTempDisabled, true);
+    }
+
+    /* ---- 每路数值 ---- */
+    for (uint8_t i = 0; i < d.ntcCount && i < DISPLAY_NTC_MAX; i++)
+    {
+        const bool ok = d.ntcOk[i];
+        const bool over = ok && d.ntcTemperatureC[i] >= d.ntcAlarmC;
+
+        if (ok)
+        {
+            fmtTemp(buffer, sizeof(buffer), d.ntcTemperatureC[i]);
+            strncat(buffer, "℃", sizeof(buffer) - strlen(buffer) - 1);
+        }
+        else
+        {
+            snprintf(buffer, sizeof(buffer), "--");
+        }
+        setText(sTempRowValue[i], cTempRowValue[i], sizeof(cTempRowValue[i]), buffer);
+
+        int32_t bar = ok ? (int32_t)(d.ntcTemperatureC[i] + 0.5f) : 0;
+        if (bar > 100)
+            bar = 100;
+        if (bar < 0)
+            bar = 0;
+        setBar(sTempRowBar[i], &cTempRowBarVal[i], bar);
+
+        const int tone = ok ? (over ? 2 : 1) : 0; /* 0 灰 / 1 绿 / 2 琥珀 */
+        if (cTempRowTone[i] != tone)
+        {
+            cTempRowTone[i] = tone;
+            const lv_color_t color = (tone == 1) ? C_GREEN : (tone == 2) ? C_AMBER
+                                                                         : C_TXT3;
+            lv_obj_set_style_bg_color(sTempRowDot[i], color, 0);
+            lv_obj_set_style_text_color(sTempRowValue[i], color, 0);
+        }
+    }
+
+    /* ---- 最高温度 ---- */
+    float highestC = 0.0f;
+    const bool anyOk = ntcHighest(d, &highestC);
+    const bool over = anyOk && highestC >= d.ntcAlarmC;
+
+    if (anyOk)
+        fmtTemp(buffer, sizeof(buffer), highestC);
+    else
+        snprintf(buffer, sizeof(buffer), "--");
+    if (setText(sTempMax, cTempMax, sizeof(cTempMax), buffer))
+        alignUnit(sTempMaxUnit, sTempMax, 2);
+
+    const int tone = anyOk ? (over ? 2 : 1) : 0;
+    if (cTempTone != tone)
+    {
+        cTempTone = tone;
+        const lv_color_t color = (tone == 1) ? C_GREEN : (tone == 2) ? C_AMBER
+                                                                     : C_TXT3;
+        lv_obj_set_style_text_color(sTempMaxState, color, 0);
+        lv_obj_set_style_bg_color(sTempMaxDot, color, 0);
+    }
+
+    if (setText(sTempMaxState, cTempState, sizeof(cTempState),
+                anyOk ? (over ? "过温" : "正常") : (d.ntcCount == 0 ? "未启用" : "无数据")))
+        alignStatusDot(sTempMaxDot, sTempMaxState);
+
+    int32_t maxBar = anyOk ? (int32_t)(highestC + 0.5f) : 0;
+    if (maxBar > 100)
+        maxBar = 100;
+    if (maxBar < 0)
+        maxBar = 0;
+    setBar(sTempMaxBar, &cTempMaxBarVal, maxBar);
+
+    /* ---- 通道数 / 过温阈值 ---- */
+    snprintf(buffer, sizeof(buffer), "共 %u 路", (unsigned)d.ntcCount);
+    setText(sTempCountLabel, cTempCount, sizeof(cTempCount), buffer);
+
+    snprintf(buffer, sizeof(buffer), "%d ℃", (int)(d.ntcAlarmC + 0.5f));
+    setText(sTempAlarmLabel, cTempAlarm, sizeof(cTempAlarm), buffer);
+
+    /* ---- 底部：两路板载温度 ---- */
+    char busTemp[8];
+    char auxTemp[8];
+    if (d.unit[0].valid)
+        fmtTemp(busTemp, sizeof(busTemp), d.unit[0].temperatureC);
+    else
+        snprintf(busTemp, sizeof(busTemp), "--");
+    if (d.unit[1].valid)
+        fmtTemp(auxTemp, sizeof(auxTemp), d.unit[1].temperatureC);
+    else
+        snprintf(auxTemp, sizeof(auxTemp), "--");
+
+    snprintf(buffer, sizeof(buffer), "总线 %s℃ · 辅助 %s℃", busTemp, auxTemp);
+    setText(sTempBoards, cTempBoards, sizeof(cTempBoards), buffer);
+
+    /* ---- 趋势（只有真的滚入新采样点时才重画） ---- */
+    trendPush(highestC, anyOk);
+    if (sTrendDirty)
+    {
+        trendRedraw();
+        sTrendDirty = false;
+    }
+
+    /* ---- 顶栏状态 ---- */
+    const char *status = (d.ntcCount == 0) ? "NTC 关闭" : !anyOk ? "NTC 无数据" : over ? "过温" : "NTC 正常";
+    const lv_color_t color = (d.ntcCount == 0 || !anyOk || over) ? C_AMBER : C_GREEN;
+    if (strncmp(cTempStatus, status, sizeof(cTempStatus) - 1) != 0)
+    {
+        strncpy(cTempStatus, status, sizeof(cTempStatus) - 1);
+        lv_label_set_text(sTempStatus, status);
+        lv_obj_set_style_text_color(sTempStatus, color, 0);
+        alignStatusDot(sTempStatusDot, sTempStatus);
+    }
+}
+
+/* ============================================================================
+ *  第 2 页：系统信息
+ * ========================================================================== */
+
+static void buildRow(lv_obj_t *screen, uint8_t index, int32_t y, const char *key, const char *value)
+{
+    mkLab(screen, 14, y + 4, F_SM, C_TXT3, key);
+    sSysRow[index] = mkLabRight(screen, 100, y + 3, 126, F_SM, C_TXT, value);
+
+    lv_obj_t *ln = mkObj(screen, 14, y + 23, 212, 1);
+    lv_obj_set_style_bg_opa(ln, 14, 0);
+    lv_obj_set_style_bg_color(ln, lv_color_hex(0xFFFFFF), 0);
+}
+
+static lv_obj_t *mkBadge(lv_obj_t *screen, int32_t x, int32_t y, int32_t w, const char *text)
+{
+    lv_obj_t *o = mkObj(screen, x, y, w, 17);
+    lv_obj_set_style_radius(o, 4, 0);
+    lv_obj_set_style_bg_opa(o, 16, 0);
+    lv_obj_set_style_bg_color(o, C_CYAN, 0);
+    lv_obj_set_style_border_width(o, 1, 0);
+    lv_obj_set_style_border_color(o, lv_color_hex(0x2C5A70), 0);
+    lv_obj_t *l = mkLab(o, 0, 1, F_TINY, lv_color_hex(0x8FD4F8), text);
+    lv_obj_set_width(l, w);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    return o;
+}
+
+static lv_obj_t *buildSystem(const char *model, const char *version, const char *individualAddress)
+{
+    lv_obj_t *s = mkScreen();
+    mkTopbar(s, "系统信息", "设备正常", C_GREEN);
+
+    buildRow(s, 0, 33, "设备型号", (model != nullptr) ? model : "--");
+    buildRow(s, 1, 57, "KNX设备地址", (individualAddress != nullptr) ? individualAddress : "--");
+    sSysAddress = sSysRow[1];
+    buildRow(s, 2, 81, "输入切换", "LTC4418");
+    buildRow(s, 3, 105, "总线电源", "--");
+    sSysBus = sSysRow[3];
+    buildRow(s, 4, 129, "辅助电源", "--");
+    sSysAux = sSysRow[4];
+    buildRow(s, 5, 153, "温度检测", "NTC + TMP102");
+    buildRow(s, 6, 177, "固件版本", (version != nullptr) ? version : "--");
+
+    mkBadge(s, 14, 208, 38, "KNX");
+    mkBadge(s, 57, 208, 32, "CE");
+    sSysUptime = mkLabRight(s, 140, 209, 86, F_TINY, C_TXT3, "");
+    return s;
+}
+
+static void updateSystem(const PowerSupplyDisplayPageData &d)
+{
+    char buffer[24];
+
+    snprintf(buffer, sizeof(buffer), "SC8815 %umA", (unsigned)d.ratedBus_mA);
+    setText(sSysBus, cSysBus, sizeof(cSysBus), buffer);
+
+    snprintf(buffer, sizeof(buffer), "SC8815 %uV/%umA", (unsigned)d.ratedAux_V, (unsigned)d.ratedAux_mA);
+    setText(sSysAux, cSysAux, sizeof(cSysAux), buffer);
+
+    snprintf(buffer, sizeof(buffer), "运行 %u h", (unsigned)(d.uptime_min / 60u));
+    setText(sSysUptime, cSysUptime, sizeof(cSysUptime), buffer);
+}
+
+/* ============================================================================
+ *  对外接口
+ * ========================================================================== */
+
+void displayUiBegin(const char *modelName, const char *firmwareVersion, const char *individualAddress)
+{
+    if (sScreen[PowerSupplyDisplayPage_Home] != nullptr)
     {
         lv_obj_invalidate(lv_screen_active());
         return;
     }
 
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_remove_style_all(screen);
-    lv_obj_set_style_bg_color(screen, UI_COL_BG, 0);
-    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
-    lv_obj_set_scrollable(screen, false);
+    sScreen[PowerSupplyDisplayPage_Home] = buildHome();
+    sScreen[PowerSupplyDisplayPage_Temp] = buildTemp();
+    sScreen[PowerSupplyDisplayPage_System] = buildSystem(modelName, firmwareVersion, individualAddress);
 
-    createHalf(0, UI_CARD_Y_BUS);
-    createHalf(1, UI_CARD_Y_AUX);
-    createInputColumn();
+    sPage = PowerSupplyDisplayPage_Home;
+    lv_screen_load(sScreen[sPage]);
 }
 
-/* ============================================================================
- *  数值更新
- * ========================================================================== */
-
-static void setLabelTextIfChanged(lv_obj_t *label, char *cache, size_t cacheSize, const char *text)
+void displayUiSetKnxAddress(const char *individualAddress)
 {
-    if (strncmp(cache, text, cacheSize - 1) == 0)
+    if (sSysAddress == nullptr)
         return;
-    strncpy(cache, text, cacheSize - 1);
-    cache[cacheSize - 1] = '\0';
-    lv_label_set_text(label, text);
+    setText(sSysAddress, cSysAddress, sizeof(cSysAddress), (individualAddress != nullptr) ? individualAddress : "--");
 }
 
-void displayUiSetSide(bool isAux, const PowerSupplyDisplayValues &v)
+void displayUiUpdate(const PowerSupplyDisplayPageData &d)
 {
-    const uint8_t side = isAux ? 1 : 0;
-    if (sValueLabel[side][0] == nullptr)
+    if (sScreen[PowerSupplyDisplayPage_Home] == nullptr)
         return;
 
-    // ---- 状态 ----
-    uint8_t status = UiStatus_NoData;
-    if (v.valid)
-        status = (v.fault != 0) ? UiStatus_Fault : (v.outputOn ? UiStatus_Ok : UiStatus_Off);
-
-    lv_color_t statusColor = UI_COL_OFF;
-    if (status == UiStatus_Ok)
-        statusColor = UI_COL_OK;
-    else if (status == UiStatus_Fault)
-        statusColor = UI_COL_FAULT;
-
-    if (strncmp(sStatusCache[side], cStatusNames[status], sizeof(sStatusCache[side]) - 1) != 0)
-    {
-        strncpy(sStatusCache[side], cStatusNames[status], sizeof(sStatusCache[side]) - 1);
-        lv_label_set_text(sStatusLabel[side], cStatusNames[status]);
-        lv_obj_set_style_text_color(sStatusLabel[side], statusColor, 0);
-        lv_obj_set_style_bg_color(sStatusDot[side], statusColor, 0);
-    }
-
-    // ---- 数值（无数据 / 输出关闭时用暗色，正常时亮白）----
-    const uint8_t tone = (v.valid && v.outputOn) ? 1 : 0;
-    char buffer[24];
-    for (uint8_t i = 0; i < UI_ROW_COUNT; i++)
-    {
-        if (tone != sValueTone[side][i])
-        {
-            sValueTone[side][i] = tone;
-            lv_obj_set_style_text_color(sValueLabel[side][i], tone ? UI_COL_VALUE : UI_COL_VALUE_DIM, 0);
-        }
-
-        if (!v.valid)
-        {
-            setLabelTextIfChanged(sValueLabel[side][i], sValueCache[side][i], sizeof(sValueCache[side][i]), "--");
-            continue;
-        }
-
-        switch (i)
-        {
-            case 0: formatVoltage(buffer, sizeof(buffer), v.inputVoltage_mV); break;
-            case 1: formatCurrent(buffer, sizeof(buffer), v.inputCurrent_mA); break;
-            case 2: formatVoltage(buffer, sizeof(buffer), v.outputVoltage_mV); break;
-            case 3: formatCurrent(buffer, sizeof(buffer), v.outputCurrent_mA); break;
-            default: formatTemperature(buffer, sizeof(buffer), v.temperatureC); break;
-        }
-        setLabelTextIfChanged(sValueLabel[side][i], sValueCache[side][i], sizeof(sValueCache[side][i]), buffer);
-    }
+    updateHome(d);
+    updateTemp(d);
+    updateSystem(d);
 }
 
-void displayUiSetInputPower(bool aOn, bool bOn)
+void displayUiShowPage(uint8_t page)
 {
-    if (sInputBox[0] == nullptr)
+    if (sScreen[PowerSupplyDisplayPage_Home] == nullptr)
+        return;
+    if (page >= PowerSupplyDisplayPage_Count)
+        page = PowerSupplyDisplayPage_Home;
+    if (page == sPage)
         return;
 
-    const bool on[2] = {aOn, bOn};
-    for (uint8_t i = 0; i < 2; i++)
-    {
-        // 第一次调用时强制刷一次，之后只在状态变化时碰 LVGL
-        if (sInputValid && sInputOn[i] == on[i])
-            continue;
-
-        sInputOn[i] = on[i];
-        lv_obj_set_style_bg_color(sInputBox[i], on[i] ? UI_COL_INPUT_ON_BG : UI_COL_INPUT_OFF_BG, 0);
-        lv_obj_set_style_bg_grad_color(sInputBox[i], on[i] ? UI_COL_INPUT_ON_BG2 : UI_COL_INPUT_OFF_BG, 0);
-        lv_obj_set_style_bg_grad_dir(sInputBox[i], LV_GRAD_DIR_VER, 0);
-        lv_obj_set_style_border_color(sInputBox[i], on[i] ? UI_COL_INPUT_ON_BORDER : UI_COL_INPUT_OFF_BORDER, 0);
-        lv_obj_set_style_text_color(sInputLabel[i], on[i] ? UI_COL_INPUT_ON_TEXT : UI_COL_INPUT_OFF_TEXT, 0);
-    }
-    sInputValid = true;
+    sPage = page;
+    lv_screen_load_anim(sScreen[sPage], LV_SCREEN_LOAD_ANIM_FADE_IN, 180, 0, false);
 }
 
-/* ============================================================================
- *  报警对话框
- * ========================================================================== */
-
-bool displayUiAlarmVisible()
+void displayUiNextPage()
 {
-    return sAlarmRoot != nullptr;
+    displayUiShowPage((uint8_t)((sPage + 1) % PowerSupplyDisplayPage_Count));
 }
 
-static void createAlarmDialog()
+void displayUiPreviousPage()
 {
-    sAlarmRoot = lv_obj_create(lv_layer_top());
-    lv_obj_remove_style_all(sAlarmRoot);
-    lv_obj_set_pos(sAlarmRoot, 0, 0);
-    lv_obj_set_size(sAlarmRoot, UI_SCREEN_W, UI_SCREEN_H);
-    lv_obj_set_style_bg_color(sAlarmRoot, UI_COL_BG, 0);
-    lv_obj_set_style_bg_opa(sAlarmRoot, LV_OPA_70, 0);
-    lv_obj_set_scrollable(sAlarmRoot, false);
-
-    lv_obj_t *card = lv_obj_create(sAlarmRoot);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 220, 152);
-    lv_obj_center(card);
-    lv_obj_set_style_bg_color(card, UI_COL_DIALOG_BG, 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(card, UI_COL_DIALOG_BORDER, 0);
-    lv_obj_set_style_border_width(card, 2, 0);
-    lv_obj_set_style_radius(card, 12, 0);
-    lv_obj_set_style_shadow_width(card, 16, 0);
-    lv_obj_set_style_shadow_color(card, UI_COL_DIALOG_BORDER, 0);
-    lv_obj_set_style_shadow_opa(card, LV_OPA_30, 0);
-    lv_obj_set_scrollable(card, false);
-
-    // 顶部标题带（内缩圆角）+ 白色标题，让弹窗更像"告警卡片"
-    createBlock(card, 3, 3, 214, 26, UI_COL_DIALOG_BAND, 9);
-    sAlarmTitle = createLabel(card, "电源报警", UI_FONT_TITLE, UI_COL_VALUE, 8, 3, 204, 26, LV_TEXT_ALIGN_CENTER);
-
-    sAlarmBody = lv_label_create(card);
-    lv_label_set_text(sAlarmBody, "");
-    lv_obj_set_style_text_font(sAlarmBody, UI_FONT_SMALL, 0);
-    lv_obj_set_style_text_color(sAlarmBody, UI_COL_VALUE, 0);
-    lv_obj_set_style_text_align(sAlarmBody, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(sAlarmBody, 10, 38);
-    lv_obj_set_size(sAlarmBody, 200, 82);
-    lv_label_set_long_mode(sAlarmBody, LV_LABEL_LONG_WRAP);
-
-    createLabel(card, "故障消失后自动关闭", UI_FONT_SMALL, UI_COL_DIALOG_HINT, 8, 122, 204, 22,
-                LV_TEXT_ALIGN_CENTER);
-
-    sAlarmBodyCache[0] = '\0';
+    displayUiShowPage((uint8_t)((sPage + PowerSupplyDisplayPage_Count - 1) % PowerSupplyDisplayPage_Count));
 }
 
-static void destroyAlarmDialog()
+uint8_t displayUiPage()
 {
-    if (sAlarmRoot != nullptr)
-        lv_obj_delete(sAlarmRoot);
-    sAlarmRoot = nullptr;
-    sAlarmTitle = nullptr;
-    sAlarmBody = nullptr;
-    sAlarmBodyCache[0] = '\0';
-}
-
-void displayUiSetAlarm(bool show, const char *title, const char *body)
-{
-    if (!show)
-    {
-        destroyAlarmDialog();
-        return;
-    }
-
-    if (sAlarmRoot == nullptr)
-        createAlarmDialog();
-
-    if (title != nullptr && strncmp(lv_label_get_text(sAlarmTitle), title, 63) != 0)
-        lv_label_set_text(sAlarmTitle, title);
-
-    const char *text = (body != nullptr) ? body : "";
-    if (strncmp(sAlarmBodyCache, text, sizeof(sAlarmBodyCache) - 1) != 0)
-    {
-        strncpy(sAlarmBodyCache, text, sizeof(sAlarmBodyCache) - 1);
-        sAlarmBodyCache[sizeof(sAlarmBodyCache) - 1] = '\0';
-        lv_label_set_text(sAlarmBody, text);
-    }
+    return sPage;
 }
 
 void displayUiRefreshAll()
 {
-    lv_obj_invalidate(lv_screen_active());
-    if (sAlarmRoot != nullptr)
-        lv_obj_invalidate(sAlarmRoot);
-    if (sBootRoot != nullptr)
-        lv_obj_invalidate(sBootRoot);
-}
-
-/* ============================================================================
- *  开机界面
- *
- *    ┌──────────────────────────────────────┐
- *    │ Open              SC8815             │  左上 OpenKNX 标志（Open / 绿线 / KNX）
- *    │ ────                                  │  右侧设备名 + 中文字幕
- *    │ KNX               电源显示            │
- *    ├──────────────────────────────────────┤
- *    │ 芯片初始化                            │
- *    │ ┌──────────────────────────────────┐ │
- *    │ │ ● SC8815 总线              OK    │ │  6 行 = 两路 × SC8815 / INA238 / TMP102
- *    │ │ ● INA238 总线              OK    │ │  检测中 = 灰，成功 = 绿，失败 = 红
- *    │ │ ● TMP102 总线              失败  │ │
- *    │ │ ...                              │ │
- *    │ └──────────────────────────────────┘ │
- *    │ ▓▓▓▓▓▓▓▓▓▓░░░░░░░░░░░░░░░░░░░░░░░░░░ │  进度条
- *    │            正在检查芯片               │
- *    └──────────────────────────────────────┘
- * ========================================================================== */
-
-#define UI_BOOT_LOGO_X 12
-#define UI_BOOT_LOGO_Y 10
-#define UI_BOOT_LOGO_W 72
-#define UI_BOOT_TITLE_X 94
-#define UI_BOOT_DIVIDER_Y 66
-
-#define UI_BOOT_LIST_X 8
-#define UI_BOOT_LIST_Y 92
-#define UI_BOOT_LIST_W (UI_SCREEN_W - UI_BOOT_LIST_X - 8)
-#define UI_BOOT_LIST_H 118
-#define UI_BOOT_ROW_Y 2
-#define UI_BOOT_DOT_X 8
-#define UI_BOOT_DOT_SIZE 9
-#define UI_BOOT_NAME_X 22
-#define UI_BOOT_NAME_W 106
-#define UI_BOOT_STATE_X 136
-#define UI_BOOT_STATE_W (UI_BOOT_LIST_W - UI_BOOT_STATE_X - 8)
-
-#define UI_BOOT_PROGRESS_X 10
-#define UI_BOOT_PROGRESS_Y 214
-#define UI_BOOT_PROGRESS_H 6
-#define UI_BOOT_PROGRESS_W (UI_SCREEN_W - 2 * UI_BOOT_PROGRESS_X)
-#define UI_BOOT_FOOTER_Y 221
-
-static const char *const cBootChipNames[DISPLAY_BOOT_CHIP_COUNT] = {
-    "SC8815 总线", "INA238 总线", "TMP102 总线",
-    "SC8815 辅助", "INA238 辅助", "TMP102 辅助",
-};
-
-static const char *const cBootStateText[] = {"检测中", "OK", "失败"};
-
-static lv_color_t bootStateColor(DisplayBootState state)
-{
-    if (state == DisplayBoot_Ok)
-        return UI_COL_OK;
-    if (state == DisplayBoot_Fail)
-        return UI_COL_FAULT;
-    return UI_COL_VALUE_DIM;
-}
-
-void displayUiBeginBoot()
-{
-    displayUiFinishBoot();
-
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_pad_all(screen, 0, 0);
-    lv_obj_set_style_border_width(screen, 0, 0);
-    lv_obj_set_scrollable(screen, false);
-
-    sBootRoot = lv_obj_create(screen);
-    lv_obj_remove_style_all(sBootRoot);
-    lv_obj_set_pos(sBootRoot, 0, 0);
-    lv_obj_set_size(sBootRoot, UI_SCREEN_W, UI_SCREEN_H);
-    lv_obj_set_style_bg_color(sBootRoot, UI_COL_BG, 0);
-    lv_obj_set_style_bg_opa(sBootRoot, LV_OPA_COVER, 0);
-    lv_obj_set_scrollable(sBootRoot, false);
-
-    // ---- OpenKNX 标志：Open / 绿色总线 / KNX（画在深色底上，文字用白色）----
-    createLabel(sBootRoot, "Open", UI_FONT_SMALL, UI_COL_VALUE, UI_BOOT_LOGO_X, UI_BOOT_LOGO_Y, UI_BOOT_LOGO_W,
-                UI_ROW_H, LV_TEXT_ALIGN_CENTER);
-    createBlock(sBootRoot, UI_BOOT_LOGO_X + 6, UI_BOOT_LOGO_Y + 19, UI_BOOT_LOGO_W - 12, 2, UI_COL_BOOT_GREEN, 1);
-    createBlock(sBootRoot, UI_BOOT_LOGO_X, UI_BOOT_LOGO_Y + 16, 6, 6, UI_COL_BOOT_GREEN, 1);
-    createBlock(sBootRoot, UI_BOOT_LOGO_X + UI_BOOT_LOGO_W - 6, UI_BOOT_LOGO_Y + 16, 6, 6, UI_COL_BOOT_GREEN, 1);
-    createLabel(sBootRoot, "KNX", UI_FONT_TITLE, UI_COL_VALUE, UI_BOOT_LOGO_X, UI_BOOT_LOGO_Y + 23, UI_BOOT_LOGO_W,
-                24, LV_TEXT_ALIGN_CENTER);
-
-    createLabel(sBootRoot, "SC8815", UI_FONT_TITLE, UI_COL_VALUE, UI_BOOT_TITLE_X, UI_BOOT_LOGO_Y - 1, 140, 24,
-                LV_TEXT_ALIGN_LEFT);
-    createLabel(sBootRoot, "电源显示", UI_FONT_SMALL, UI_COL_ACCENT_BUS, UI_BOOT_TITLE_X, UI_BOOT_LOGO_Y + 23, 140,
-                UI_ROW_H, LV_TEXT_ALIGN_LEFT);
-
-    createBlock(sBootRoot, UI_BOOT_PROGRESS_X, UI_BOOT_DIVIDER_Y, UI_BOOT_PROGRESS_W, 1, UI_COL_ROW_LINE, 0);
-    createLabel(sBootRoot, "芯片初始化", UI_FONT_SMALL, UI_COL_ACCENT_BUS, UI_BOOT_PROGRESS_X + 2,
-                UI_BOOT_DIVIDER_Y + 5, 160, UI_ROW_H, LV_TEXT_ALIGN_LEFT);
-
-    // ---- 芯片状态列表 ----
-    lv_obj_t *card = lv_obj_create(sBootRoot);
-    lv_obj_remove_style_all(card);
-    lv_obj_set_pos(card, UI_BOOT_LIST_X, UI_BOOT_LIST_Y);
-    lv_obj_set_size(card, UI_BOOT_LIST_W, UI_BOOT_LIST_H);
-    lv_obj_set_style_bg_color(card, UI_COL_CARD_BG, 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(card, UI_CARD_RADIUS, 0);
-    lv_obj_set_style_border_color(card, UI_COL_CARD_BORDER, 0);
-    lv_obj_set_style_border_width(card, 1, 0);
-    lv_obj_set_scrollable(card, false);
-
-    for (uint8_t i = 0; i < DISPLAY_BOOT_CHIP_COUNT; i++)
-    {
-        const int32_t y = UI_BOOT_ROW_Y + i * UI_ROW_H;
-
-        sBootChipDot[i] = createBlock(card, UI_BOOT_DOT_X, y + 5, UI_BOOT_DOT_SIZE, UI_BOOT_DOT_SIZE, UI_COL_VALUE_DIM,
-                                     LV_RADIUS_CIRCLE);
-        createLabel(card, cBootChipNames[i], UI_FONT_SMALL, UI_COL_VALUE, UI_BOOT_NAME_X, y, UI_BOOT_NAME_W,
-                    UI_ROW_H, LV_TEXT_ALIGN_LEFT);
-        sBootChipState[i] = createLabel(card, cBootStateText[DisplayBoot_Pending], UI_FONT_SMALL, UI_COL_VALUE_DIM,
-                                        UI_BOOT_STATE_X, y, UI_BOOT_STATE_W, UI_ROW_H, LV_TEXT_ALIGN_RIGHT);
-        sBootChipShown[i] = DisplayBoot_Pending;
-    }
-
-    // ---- 进度条 ----
-    createBlock(sBootRoot, UI_BOOT_PROGRESS_X, UI_BOOT_PROGRESS_Y, UI_BOOT_PROGRESS_W, UI_BOOT_PROGRESS_H,
-                UI_COL_ROW_LINE, 3);
-    sBootProgressFill = createBlock(sBootRoot, UI_BOOT_PROGRESS_X, UI_BOOT_PROGRESS_Y, 0, UI_BOOT_PROGRESS_H,
-                                    UI_COL_ACCENT_BUS, 3);
-    sBootProgressShown = 0xFF;
-
-    // ---- 底部总结 ----
-    sBootFooter = createLabel(sBootRoot, "正在检查芯片", UI_FONT_SMALL, UI_COL_VALUE_DIM, UI_BOOT_PROGRESS_X,
-                              UI_BOOT_FOOTER_Y, UI_BOOT_PROGRESS_W, UI_ROW_H, LV_TEXT_ALIGN_CENTER);
-    strncpy(sBootFooterCache, "正在检查芯片", sizeof(sBootFooterCache) - 1);
-
-    lv_obj_invalidate(sBootRoot);
-}
-
-void displayUiSetBootChip(uint8_t index, DisplayBootState state)
-{
-    if (sBootRoot == nullptr || index >= DISPLAY_BOOT_CHIP_COUNT)
-        return;
-    if (sBootChipShown[index] == state)
-        return;
-
-    sBootChipShown[index] = state;
-    const lv_color_t color = bootStateColor(state);
-    lv_label_set_text(sBootChipState[index], cBootStateText[state]);
-    lv_obj_set_style_text_color(sBootChipState[index], color, 0);
-    lv_obj_set_style_bg_color(sBootChipDot[index], color, 0);
-
-    bool allDone = true;
-    bool anyFail = false;
-    for (uint8_t i = 0; i < DISPLAY_BOOT_CHIP_COUNT; i++)
-    {
-        if (sBootChipShown[i] == DisplayBoot_Pending)
-            allDone = false;
-        else if (sBootChipShown[i] == DisplayBoot_Fail)
-            anyFail = true;
-    }
-
-    if (allDone && sBootFooter != nullptr)
-    {
-        const char *text = anyFail ? "初始化完成，有故障" : "初始化完成";
-        if (strncmp(sBootFooterCache, text, sizeof(sBootFooterCache) - 1) != 0)
-        {
-            strncpy(sBootFooterCache, text, sizeof(sBootFooterCache) - 1);
-            sBootFooterCache[sizeof(sBootFooterCache) - 1] = '\0';
-            lv_label_set_text(sBootFooter, text);
-        }
-        lv_obj_set_style_text_color(sBootFooter, anyFail ? UI_COL_FAULT : UI_COL_OK, 0);
-    }
-}
-
-void displayUiSetBootProgress(uint8_t percent)
-{
-    if (sBootProgressFill == nullptr || percent > 100 || percent == sBootProgressShown)
-        return;
-
-    sBootProgressShown = percent;
-    const int32_t width = (UI_BOOT_PROGRESS_W * percent) / 100;
-    lv_obj_set_width(sBootProgressFill, width);
-    lv_obj_set_style_radius(sBootProgressFill, (width > 0 && width < UI_BOOT_PROGRESS_H) ? width / 2 : 3, 0);
-}
-
-void displayUiFinishBoot()
-{
-    if (sBootRoot != nullptr)
-        lv_obj_delete(sBootRoot);
-
-    sBootRoot = nullptr;
-    sBootProgressFill = nullptr;
-    sBootFooter = nullptr;
-    for (uint8_t i = 0; i < DISPLAY_BOOT_CHIP_COUNT; i++)
-    {
-        sBootChipDot[i] = nullptr;
-        sBootChipState[i] = nullptr;
-        sBootChipShown[i] = DisplayBoot_Pending;
-    }
-    sBootProgressShown = 0xFF;
-    sBootFooterCache[0] = '\0';
-}
-
-bool displayUiBootVisible()
-{
-    return sBootRoot != nullptr;
+    for (uint8_t i = 0; i < PowerSupplyDisplayPage_Count; i++)
+        if (sScreen[i] != nullptr)
+            lv_obj_invalidate(sScreen[i]);
 }

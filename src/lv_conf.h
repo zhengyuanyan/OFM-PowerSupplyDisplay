@@ -19,9 +19,9 @@
  *    1) 文件开头的 #if 0 -> #if 1（启用本文件）
  *    2) LV_USE_GENERIC_MIPI / LV_USE_ST7789 = 1（ST7789 驱动）
  *    3) LV_USE_FONT_COMPRESSED = 1（字库用 lv_font_conv 的默认压缩）
- *    4) LV_MEM_SIZE 64K -> 40K，并关闭所有用不到的部件/主题/布局
- *       （OBJ + LABEL + 默认主题就够画这个界面；app 分区只有 1 MB，
- *        全开部件会直接链接溢出 FLASH）
+ *    4) LV_MEM_SIZE 64K -> 80K（三页界面同时常驻，几十个对象），
+ *       并关掉用不到的部件/主题/布局，只留 OBJ + LABEL + BAR + LINE
+ *       + 默认主题（app 分区只有 1 MB，全开部件会直接链接溢出 FLASH）
  *  找到本文件的方式：platformio.custom.ini 里定义了 LV_CONF_INCLUDE_SIMPLE
  *  并把本模块的 src/ 加进 include path。
  *  升级 LVGL 时请重新取模板并重做这几处改动。
@@ -71,7 +71,7 @@
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
 /** Size of the pool `lv_malloc()` allocates from. Needs to be at least 2kB (2048). */
 /* OFM: RP2040 只有 264 KB RAM，界面很小，40 KB 足够（原模板 64 KB）。 */
-#define LV_MEM_SIZE 40960
+#define LV_MEM_SIZE 81920
 
 /** Place the pool at a fixed address instead of allocating it as a normal array.
  *  0: unused.
@@ -1254,7 +1254,7 @@
 #define LV_USE_ARCLABEL 0
 
 /** Bar */
-#define LV_USE_BAR 0
+#define LV_USE_BAR 1
 
 /** Generates Code 128 barcodes.
  *
@@ -1464,7 +1464,7 @@
 #define LV_USE_LED 0
 
 /** Line */
-#define LV_USE_LINE 0
+#define LV_USE_LINE 1
 
 /** List */
 #define LV_USE_LIST 0
