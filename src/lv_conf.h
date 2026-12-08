@@ -19,8 +19,8 @@
  *    1) 文件开头的 #if 0 -> #if 1（启用本文件）
  *    2) LV_USE_GENERIC_MIPI / LV_USE_ST7789 = 1（ST7789 驱动）
  *    3) LV_USE_FONT_COMPRESSED = 1（字库用 lv_font_conv 的默认压缩）
- *    4) LV_MEM_SIZE 64K -> 80K（三页界面同时常驻，几十个对象），
- *       并关掉用不到的部件/主题/布局，只留 OBJ + LABEL + BAR + LINE
+ *    4) LV_MEM_SIZE 64K -> 80K（三页界面 + 开机画面同时常驻），
+ *       并关掉用不到的部件/主题/布局，只留 OBJ + LABEL + BAR + LINE + IMAGE
  *       + 默认主题（app 分区只有 1 MB，全开部件会直接链接溢出 FLASH）
  *  找到本文件的方式：platformio.custom.ini 里定义了 LV_CONF_INCLUDE_SIMPLE
  *  并把本模块的 src/ 加进 include path。
@@ -1408,7 +1408,7 @@
 #define LV_USE_GSTREAMER 0
 
 /** Image */
-#define LV_USE_IMAGE 0
+#define LV_USE_IMAGE 1
 
 /** Image button */
 #define LV_USE_IMAGEBUTTON 0

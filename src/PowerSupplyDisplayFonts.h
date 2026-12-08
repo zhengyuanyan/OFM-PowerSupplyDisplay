@@ -4,7 +4,7 @@
  *  本模块使用的中文字库（由 tools/gen-fonts.ps1 生成，见 README）
  * ----------------------------------------------------------------------------
  *  字库只包含界面实际用到的字符，所以体积很小：
- *    lv_font_ps_10 / _11 / _13 / _16 : 界面文案 + ASCII
+ *    lv_font_ps_10 / _11 / _13      : 界面文案 + ASCII
  *    lv_font_ps_30                   : 只有数字和 "."（主数值，避免 30 px 汉字占体积）
  *  改了界面文案后必须重新生成，否则新字符会显示成方框。
  * ========================================================================== */
@@ -14,5 +14,4 @@
 LV_FONT_DECLARE(lv_font_ps_10)
 LV_FONT_DECLARE(lv_font_ps_11)
 LV_FONT_DECLARE(lv_font_ps_13)
-LV_FONT_DECLARE(lv_font_ps_16)
 LV_FONT_DECLARE(lv_font_ps_30)

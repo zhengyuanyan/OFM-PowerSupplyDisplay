@@ -5,15 +5,30 @@
 
 用于 OpenKNX 的 SC8815 电源设备（本仓库配套 `OFM-SC8815PowerSupply`）。
 
+## 开机画面
+
+上电先放开机画面（移植自 `KNX_PSU_UI` 的 `ui_boot.c`）：
+
+* OpenKNX 字标（150×89 RGB565）整组淡入 + `BUS POWER SUPPLY` 品牌行
+* 光带自左向右扫过（加色混合高光）
+* 进度条 0 → 100 %，随后状态文字变绿“初始化完成”
+* 约 2.5 s 后淡切到主页；底部显示固件版本与型号
+
+开机画面期间按任意键 = 跳过，背光始终点亮；控制台 `disp boot` 可重播。
+`-D OPENKNX_DISPLAY_BOOT_SCREEN=0` 可关掉开机画面，上电直接进主页。
+
 ## 三页界面
 
 用两路 SC8815 的外部复位按键**短按翻页**：
 
 | 按键 | 动作 |
 |---|---|
-| 总线侧复位按键 `OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN` | 上一页 |
-| 辅助侧复位按键 `OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN` | 下一页 |
+| 总线侧复位按键 `OPENKNX_BPS_SC8815_BUS_POWER_SUPPLY_RESET_PIN` | 短按 = 上一页 |
+| 辅助侧复位按键 `OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN` | 短按 = 下一页 |
 
+**翻页在松开时生效，而且只有短按才翻页。** 这两根线同时是电源复位按键，
+按住 3 s 会复位对应电源；按住超过 1 s 就记为长按，松开时**不会**翻页
+（以前是按下就翻页，于是长按复位总会顺带跳一页）。
 这两根线只读，不 `pinMode`、不消费事件：长按 3 s 的复位判定仍由
 `OFM-SC8815PowerSupply` 负责，本模块不会干扰它。
 背光因超时熄灭时，第一下按键只点亮屏幕、不翻页。
@@ -158,6 +173,7 @@ disp invert on | off    屏幕反色
 disp rot <0..3>         屏幕方向
 disp timeout <0..3600>  背光超时秒数（0 = 常亮）
 disp page <0..2>        跳到指定页（0 主页 / 1 温度 / 2 系统）
+disp boot               重播开机画面
 disp redraw             整屏强制重绘
 disp reset              面板参数恢复默认
 ```
@@ -171,9 +187,12 @@ disp reset              面板参数恢复默认
 |---|---|
 | `lv_font_ps_10` | 极小标注 |
 | `lv_font_ps_11` | 卡片标题 / 正文 |
-| `lv_font_ps_13` | 页面标题 |
-| `lv_font_ps_16` | 中号数值 |
+| `lv_font_ps_13` | 页面标题 / 中号数值（`F_LG` 也用它） |
 | `lv_font_ps_30` | 主数值（**只有** `.-/0-9`，30 px 汉字太占 flash） |
+
+脚本只扫描 `PowerSupplyDisplayUi.cpp` / `PowerSupplyDisplayBootUi.cpp` 里的字符串
+（只有这些字符串会被画到屏上）；控制台帮助与日志里的汉字不进字库，否则多出
+80 多个字、约 28 KB flash。
 
 **改了任何界面文案后必须重新生成**，否则新字会画成方框：
 
@@ -185,9 +204,16 @@ powershell -ExecutionPolicy Bypass -File tools\gen-fonts.ps1
 
 ## 注意：app 分区只有 1 MB
 
-RP2040 上留给固件的是 1 MB。`src/lv_conf.h` 里关掉了所有用不到的部件，
-只留 `OBJ` + `LABEL` + `BAR` + `LINE` + 默认主题（并关了 flex/grid、simple 主题）。
-当前占用约 **90 % flash / 61 % RAM**（LVGL 堆 80 KB，三页界面同时常驻）。
+RP2040 上留给固件的是 1 MB（`0x000f4000` 之前是固件，之后是 KNX 数据与文件系统）。
+`src/lv_conf.h` 里关掉了所有用不到的部件，只留 `OBJ` + `LABEL` + `BAR` + `LINE` + `IMAGE`
++ 默认主题（并关了 flex/grid、simple 主题）。
+
+当前占用约 **93 % flash（991 KB，剩余约 7 KB）/ 61 % RAM**（LVGL 堆 80 KB，
+三页界面 + 开机画面同时常驻）。
+
+开机画面的字标在 `src/images/PowerSupplyDisplayLogo.c`（150×89 **RGB565**，26.7 KB）：
+按开机画面那一行的渐变背景做了预合成，所以没有 alpha 通道——整组淡入时图片底
+正好等于背景色，不会露出接缝；换成 ARGB8888 会多占 26.7 KB，放不下。
 要加新部件（表格、图表、按钮…）前请先确认放得下。
 
 ## 文件结构

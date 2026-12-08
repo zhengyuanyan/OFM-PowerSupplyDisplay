@@ -1,6 +1,7 @@
 #include "PowerSupplyDisplayModule.h"
 
 #include "ModuleVersionCheck.h"
+#include "PowerSupplyDisplayBootUi.h"
 #include "PowerSupplyDisplayPort.h"
 
 // 可选依赖：NTC 温度检测模块（lib/OFM-NtcSensor）。没有这个库时温度页显示"--"。
@@ -40,6 +41,11 @@ PowerSupplyDisplayModule openknxPowerSupplyDisplayModule;
 
 /// 翻页键按下后需要保持多久才当真的按下（滤掉线上的毛刺）
 #define DISPLAY_BUTTON_CONFIRM_MS 50
+
+/// 按住超过这个时间就算“长按 = 复位”，松开时不能再翻页。
+/// 电源模块的长按复位是 3000 ms，这里取 1000 ms 留足裕量：
+/// 短按（翻页）一定远小于它，而长按（复位）一定超过它。
+#define DISPLAY_PAGE_LONGPRESS_MS 1000
 
 static void initInputStatusPins()
 {
@@ -313,6 +319,8 @@ void PowerSupplyDisplayModule::registerPageButtons()
     _pageButton[_pageButtonCount].raw = false;
     _pageButton[_pageButtonCount].pressed = false;
     _pageButton[_pageButtonCount].timer = 0;
+    _pageButton[_pageButtonCount].pressStart = 0;
+    _pageButton[_pageButtonCount].longPress = false;
     _pageButtonCount++;
 #endif
 #if defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN) && defined(OPENKNX_BPS_SC8815_AUX_POWER_SUPPLY_RESET_PIN_ACTIVE_ON)
@@ -321,12 +329,25 @@ void PowerSupplyDisplayModule::registerPageButtons()
     _pageButton[_pageButtonCount].raw = false;
     _pageButton[_pageButtonCount].pressed = false;
     _pageButton[_pageButtonCount].timer = 0;
+    _pageButton[_pageButtonCount].pressStart = 0;
+    _pageButton[_pageButtonCount].longPress = false;
     _pageButtonCount++;
 #endif
 }
 
 /**
- * @brief 扫描翻页按键：按下边沿翻一页；背光熄灭时第一下只叫醒屏幕
+ * @brief 扫描翻页按键
+ *
+ * **翻页发生在"松开"时，而且只有短按才翻页。**
+ *
+ * 这两根线同时是 SC8815 的外部复位按键：按住 3 s 会复位电源（见
+ * OFM-SC8815PowerSupply 的 BPS_BUTTON_HOLD_MS）。以前是"按下就翻页"，
+ * 于是长按复位总会顺带翻一页，现场看到的就是"复位一次页面跳一次"。
+ *
+ * 现在的规则：
+ *   按下            -> 只点亮背光（开机画面期间则跳过开机画面），不翻页
+ *   按住 >= 1 s     -> 记为长按（复位），松开时绝不翻页
+ *   短按后松开      -> 翻一页
  *
  * 纯旁听：不 pinMode、不消费事件，所以既不影响 OpenKNX 的编程模式，
  * 也不影响电源模块的长按 3 s 复位判定。
@@ -354,23 +375,64 @@ void PowerSupplyDisplayModule::updatePageButtons(uint32_t now)
         const bool wasPressed = b.pressed;
         b.pressed = b.raw;
 
-        if (!b.pressed || wasPressed)
+        if (b.pressed && !wasPressed)
+        {
+            // ---- 按下边沿：只唤醒屏幕，不翻页 ----
+            b.pressStart = now;
+            b.longPress = false;
+
+            const bool bootWasActive = displayUiBootActive();
+            const bool backlightWasOn = _backlightOn;
+
+            _userOff = false; // 有按键动作就以"要看得见"为准
+            wake("button");
+
+            if (bootWasActive)
+            {
+                // 开机画面期间按任意键 = 跳过开机画面，这一下不再翻页
+                displayUiBootSkip();
+                b.longPress = true;
+            }
+            else if (!backlightWasOn)
+            {
+                // 背光原本是灭的：第一下只点亮屏幕，不翻页
+                b.longPress = true;
+            }
             continue;
+        }
 
-        // ---- 按下边沿 ----
-        const bool wasOn = _backlightOn;
-        _userOff = false; // 有按键动作就以"要看得见"为准
-        wake("button");
-        if (!wasOn)
-            continue; // 这一下只是把屏幕叫醒
+        if (!b.pressed && wasPressed)
+        {
+            // ---- 松开边沿：短按才翻页 ----
+            const bool longPress = b.longPress || delayCheckMillis(b.pressStart, DISPLAY_PAGE_LONGPRESS_MS);
+            b.longPress = false;
 
-        if (i == 0)
-            displayUiPreviousPage();
-        else
-            displayUiNextPage();
+            if (longPress)
+            {
+                logDebugP("Display: %s button release ignored (held long or used to wake)", i == 0 ? "bus" : "aux");
+                continue;
+            }
 
-        logInfoP("Display: page %u (%s button)", (unsigned)displayUiPage(), i == 0 ? "bus" : "aux");
+            pageFromButton(i);
+        }
+        else if (b.pressed && !b.longPress && delayCheckMillis(b.pressStart, DISPLAY_PAGE_LONGPRESS_MS))
+        {
+            // 按住不放：标成长按，松开时就不翻页了
+            b.longPress = true;
+            logInfoP("Display: %s button long press, page switch suppressed", i == 0 ? "bus" : "aux");
+        }
     }
+}
+
+/// 短按松开后翻页（0 = 上一页 / 1 = 下一页）
+void PowerSupplyDisplayModule::pageFromButton(uint8_t index)
+{
+    if (index == 0)
+        displayUiPreviousPage();
+    else
+        displayUiNextPage();
+
+    logInfoP("Display: page %u (%s button)", (unsigned)displayUiPage(), index == 0 ? "bus" : "aux");
 }
 
 /* ============================================================================
@@ -427,6 +489,13 @@ void PowerSupplyDisplayModule::updateBacklight(uint32_t now)
     {
         _faultStable = fault;
         logInfoP("Display: fault state %s", fault ? "active (backlight stays on)" : "cleared");
+    }
+
+    // 开机画面期间保持点亮（动画只有 2.5 s，不能让它中途灭掉）
+    if (displayUiBootActive())
+    {
+        wake("boot screen");
+        return;
     }
 
     // 常亮（ETS 里超时 = 0）就一直亮。
@@ -488,8 +557,10 @@ void PowerSupplyDisplayModule::showHelp()
     openknx.console.printHelpLine("disp rot <0..3>", "屏幕方向 0/90/180/270 度");
     openknx.console.printHelpLine("disp timeout <0..300>", "背光超时秒数（0 = 常亮）");
     openknx.console.printHelpLine("disp page <0..2>", "跳到指定页：0 主页 / 1 温度 / 2 系统");
+    openknx.console.printHelpLine("disp boot", "重播开机画面（OpenKNX 字标淡入 + 光带 + 进度条）");
     openknx.console.printHelpLine("disp redraw", "整屏强制重绘");
     openknx.console.printHelpLine("(硬件)", "短按总线复位按键 = 上一页，短按辅助复位按键 = 下一页");
+    openknx.console.printHelpLine("(硬件)", "长按（>=1 s）这两个按键 = 电源复位，不翻页；开机画面期间按任意键 = 跳过");
 }
 
 bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagnoseKo)
@@ -599,6 +670,20 @@ bool PowerSupplyDisplayModule::processCommand(const std::string cmd, bool diagno
         {
             logInfoP("disp: page out of range (0..2)");
         }
+        return true;
+    }
+
+    if (arguments == "boot")
+    {
+        if (!_displayOk || !_enabled)
+        {
+            logInfoP("disp: display not available");
+            return true;
+        }
+        _userOff = false;
+        wake("console");
+        displayUiBootReplay();
+        logInfoP("Display: boot screen replayed");
         return true;
     }
 

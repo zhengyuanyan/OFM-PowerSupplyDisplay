@@ -35,8 +35,15 @@ if (-not (Test-Path $FontFile)) {
 }
 
 # ---- 1. collect the characters used in string literals ---------------------
+# Only the two UI sources are scanned: they hold every string that is actually
+# drawn on the screen.  The module sources contain console help / log text which
+# is never rendered on the LCD -- including those glyphs would cost ~28 KB of
+# font bitmaps, and the app partition is only 1 MB.
 $chars = New-Object 'System.Collections.Generic.HashSet[char]'
-$files = @(Get-ChildItem -Path $srcDir -Filter *.cpp) + @(Get-ChildItem -Path $srcDir -Filter *.h)
+$files = @(
+    (Join-Path $srcDir "PowerSupplyDisplayUi.cpp"),
+    (Join-Path $srcDir "PowerSupplyDisplayBootUi.cpp")
+) | Where-Object { Test-Path $_ } | ForEach-Object { Get-Item -LiteralPath $_ }
 
 foreach ($file in $files) {
     # -Encoding UTF8 is mandatory: the sources contain Chinese text
@@ -75,7 +82,7 @@ $sizes = @(
     @{ Name = "lv_font_ps_10"; Size = 10; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
     @{ Name = "lv_font_ps_11"; Size = 11; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
     @{ Name = "lv_font_ps_13"; Size = 13; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
-    @{ Name = "lv_font_ps_16"; Size = 16; Symbols = $symbols;    Range = "0x20-0x7E"; Expected = $chars.Count },
+
     @{ Name = "lv_font_ps_30"; Size = 30; Symbols = $numSymbols; Range = "";           Expected = 13 }
 )
 

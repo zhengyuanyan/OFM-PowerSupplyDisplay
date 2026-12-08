@@ -87,5 +87,9 @@ void displayUiPreviousPage();
 /// 当前页面编号
 uint8_t displayUiPage();
 
+/// 开机画面结束后切主页（只给 PowerSupplyDisplayBootUi 用：此时 sPage 已经是
+/// 主页，用 displayUiShowPage() 会被"已在目标页"提前返回挡掉）
+void displayUiShowHomeFromBoot();
+
 /// 颜色反转 / 方向变更后强制整屏重绘
 void displayUiRefreshAll();

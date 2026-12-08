@@ -104,9 +104,11 @@ class PowerSupplyDisplayModule : public OpenKNX::Module
     {
         uint8_t pin = 0;
         uint8_t activeLevel = LOW;
-        bool raw = false;     ///< 上一次读到的原始有效电平
-        bool pressed = false; ///< 去抖后的状态
+        bool raw = false;          ///< 上一次读到的原始有效电平
+        bool pressed = false;      ///< 去抖后的状态
         uint32_t timer = 0;
+        uint32_t pressStart = 0;   ///< 本次按下的时间戳（判断短按 / 长按）
+        bool longPress = false;    ///< 本次按住已经达到"复位"长度，松开时不要翻页
     };
 
     PowerSupplyDisplayValues _unit[PowerSupplyDisplay_SideCount];
@@ -144,6 +146,7 @@ class PowerSupplyDisplayModule : public OpenKNX::Module
     void applyParameters(bool configured);
     void registerPageButtons();
     void updatePageButtons(uint32_t now);
+    void pageFromButton(uint8_t index);
     void sampleKnxAddress(uint32_t now);
     void pushUiData(uint32_t now);
 

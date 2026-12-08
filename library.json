@@ -1,6 +1,6 @@
 {
     "name": "OFM-PowerSupplyDisplay",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "description": "1.54\" ST7789 240x240 status display for OpenKNX SC8815 power supplies (LVGL 9.6, Chinese UI, alarm popups)",
     "homepage": "https://openknx.de",
     "authors": {

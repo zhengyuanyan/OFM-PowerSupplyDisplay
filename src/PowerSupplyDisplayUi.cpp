@@ -1,5 +1,6 @@
 #include "PowerSupplyDisplayUi.h"
 
+#include "PowerSupplyDisplayBootUi.h"
 #include "PowerSupplyDisplayFonts.h"
 
 #include <stdio.h>
@@ -30,7 +31,7 @@
 #define F_TINY (&lv_font_ps_10) /* 极小标注 */
 #define F_SM (&lv_font_ps_11)   /* 卡片标题 / 正文 */
 #define F_MD (&lv_font_ps_13)   /* 页面标题 */
-#define F_LG (&lv_font_ps_16)   /* 中号数值 */
+#define F_LG (&lv_font_ps_13)   /* 中号数值（与 F_MD 同字号，省 flash） */
 #define F_NUM (&lv_font_ps_30)  /* 主数值（只有数字） */
 
 /* 颜色 */
@@ -803,6 +804,11 @@ static void updateSystem(const PowerSupplyDisplayPageData &d)
  *  对外接口
  * ========================================================================== */
 
+/// 1 = 上电显示开机画面（ui_boot）；没有 LCD 的机型可在 build_flags 里置 0
+#ifndef OPENKNX_DISPLAY_BOOT_SCREEN
+    #define OPENKNX_DISPLAY_BOOT_SCREEN 1
+#endif
+
 void displayUiBegin(const char *modelName, const char *firmwareVersion, const char *individualAddress)
 {
     if (sScreen[PowerSupplyDisplayPage_Home] != nullptr)
@@ -816,7 +822,16 @@ void displayUiBegin(const char *modelName, const char *firmwareVersion, const ch
     sScreen[PowerSupplyDisplayPage_System] = buildSystem(modelName, firmwareVersion, individualAddress);
 
     sPage = PowerSupplyDisplayPage_Home;
+
+#if OPENKNX_DISPLAY_BOOT_SCREEN
+    // 上电先放开机画面（ui_boot），走完自动淡切主页
+    char bootVersion[32];
+    snprintf(bootVersion, sizeof(bootVersion), "FW %s · %s", (firmwareVersion != nullptr) ? firmwareVersion : "-",
+             (modelName != nullptr) ? modelName : "-");
+    displayUiBootBegin(bootVersion);
+#else
     lv_screen_load(sScreen[sPage]);
+#endif
 }
 
 void displayUiSetKnxAddress(const char *individualAddress)
@@ -842,11 +857,23 @@ void displayUiShowPage(uint8_t page)
         return;
     if (page >= PowerSupplyDisplayPage_Count)
         page = PowerSupplyDisplayPage_Home;
-    if (page == sPage)
+
+    // 开机画面还在放：先停掉它（否则"sPage 已等于目标页"会把切换挡掉）
+    displayUiBootCancel();
+
+    if (page == sPage && lv_screen_active() == sScreen[page])
         return;
 
     sPage = page;
     lv_screen_load_anim(sScreen[sPage], LV_SCREEN_LOAD_ANIM_FADE_IN, 180, 0, false);
+}
+
+void displayUiShowHomeFromBoot()
+{
+    if (sScreen[PowerSupplyDisplayPage_Home] == nullptr)
+        return;
+    sPage = PowerSupplyDisplayPage_Home;
+    lv_screen_load_anim(sScreen[sPage], LV_SCREEN_LOAD_ANIM_FADE_IN, 250, 0, false);
 }
 
 void displayUiNextPage()
